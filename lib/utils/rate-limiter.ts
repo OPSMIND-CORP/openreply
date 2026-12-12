@@ -263,7 +263,6 @@ export async function slowDownPace(instagramAccountId: string): Promise<number> 
   const next = slowerInterval(await currentDMInterval(instagramAccountId));
   const client = getRedis();
   await client.set(intervalKey(instagramAccountId), String(next), "EX", 7 * 24 * 3600);
-  await client.set(calmKey(instagramAccountId), "1", "PX", CALM_BEFORE_SPEEDUP_MS);
   return next;
 }
 
@@ -332,6 +331,9 @@ export async function startMetaCooldown(
     pause = metaCooldownFor(count);
   }
   await client.set(cooldownKey(instagramAccountId), "1", "PX", pause);
+  // The calm hour that allows speeding up again counts from the end of the
+  // pause, so a lifted block never resumes straight into a faster pace.
+  await client.set(calmKey(instagramAccountId), "1", "PX", pause + CALM_BEFORE_SPEEDUP_MS);
   return pause;
 }
 
