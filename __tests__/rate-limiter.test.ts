@@ -134,3 +134,15 @@ describe("incrementDMCounter", () => {
     expect(count).toBe(51);
   });
 });
+
+describe("metaCooldownFor", () => {
+  it("doubles the pause for each throttle in a row, up to the ceiling", async () => {
+    const { metaCooldownFor, META_COOLDOWN_MS, META_COOLDOWN_MAX_MS } = await import(
+      "../lib/utils/rate-limiter"
+    );
+    expect(metaCooldownFor(1)).toBe(META_COOLDOWN_MS);
+    expect(metaCooldownFor(2)).toBe(Math.min(META_COOLDOWN_MAX_MS, META_COOLDOWN_MS * 2));
+    expect(metaCooldownFor(3)).toBe(Math.min(META_COOLDOWN_MAX_MS, META_COOLDOWN_MS * 4));
+    expect(metaCooldownFor(50)).toBe(META_COOLDOWN_MAX_MS);
+  });
+});

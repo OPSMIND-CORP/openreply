@@ -32,6 +32,14 @@ const REQUEUE_DELAY_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_REQUEUE_ATTEMPTS = envInt("IG_RATE_LIMIT_MAX_REQUEUES", 3, 1, 200);
 // After Meta throttles an account, pause every DM for it this long.
 const META_COOLDOWN_MS = envInt("IG_META_COOLDOWN_MINUTES", 20, 1, 240) * 60 * 1000;
+// Throttles in a row double the pause (20 → 40 → 80 … min) up to this ceiling.
+// A long Meta block (hours) answers every early probe with another 613, and
+// probing every 20 min can keep the block alive; backing off lets it expire.
+const META_COOLDOWN_MAX_MS =
+  Math.max(
+    envInt("IG_META_COOLDOWN_MAX_MINUTES", 240, 1, 24 * 60) * 60 * 1000,
+    envInt("IG_META_COOLDOWN_MINUTES", 20, 1, 240) * 60 * 1000
+  );
 
 let redis: Redis | null = null;
 
@@ -224,15 +232,40 @@ export async function publicReplyCooldownRemaining(
 
 const cooldownKey = (instagramAccountId: string) => `rate:dm:cooldown:${instagramAccountId}`;
 
+const throttleCountKey = (instagramAccountId: string) =>
+  `rate:dm:throttles:${instagramAccountId}`;
+
+/** Pause for the n-th throttle in a row: base × 2^(n-1), capped. */
+export function metaCooldownFor(consecutiveThrottles: number): number {
+  const n = Math.max(1, consecutiveThrottles);
+  return Math.min(META_COOLDOWN_MAX_MS, META_COOLDOWN_MS * 2 ** Math.min(n - 1, 16));
+}
+
 /**
  * Meta throttled this account (error 613 / 4 / 17 / 32): pause every DM for it
  * so the other queued jobs don't keep hitting the API and extend the block.
+ * Each throttle in a row (no successful send in between) doubles the pause.
+ * Returns the pause applied, in milliseconds.
  */
 export async function startMetaCooldown(
   instagramAccountId: string,
-  ms: number = META_COOLDOWN_MS
-): Promise<void> {
-  await getRedis().set(cooldownKey(instagramAccountId), "1", "PX", ms);
+  ms?: number
+): Promise<number> {
+  const client = getRedis();
+  let pause = ms;
+  if (pause === undefined) {
+    const key = throttleCountKey(instagramAccountId);
+    const count = await client.incr(key);
+    await client.expire(key, 24 * 3600);
+    pause = metaCooldownFor(count);
+  }
+  await client.set(cooldownKey(instagramAccountId), "1", "PX", pause);
+  return pause;
+}
+
+/** A DM went through: the next throttle starts again from the base pause. */
+export async function clearMetaThrottles(instagramAccountId: string): Promise<void> {
+  await getRedis().del(throttleCountKey(instagramAccountId));
 }
 
 /** Milliseconds left of the Meta cooldown for this account (0 = none). */
@@ -317,4 +350,4 @@ export async function resetRateLimit(
 }
 
 // Export constants for use in tests
-export { RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, REQUEUE_DELAY_MS, MAX_REQUEUE_ATTEMPTS, META_COOLDOWN_MS };
+export { RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, REQUEUE_DELAY_MS, MAX_REQUEUE_ATTEMPTS, META_COOLDOWN_MS, META_COOLDOWN_MAX_MS };

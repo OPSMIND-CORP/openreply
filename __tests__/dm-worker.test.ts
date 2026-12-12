@@ -108,6 +108,7 @@ vi.mock("@/lib/utils/rate-limiter", () => ({
   reserveDMSlot: mockReserveDMSlot,
   metaCooldownRemaining: mockCooldownRemaining,
   startMetaCooldown: mockStartCooldown,
+  clearMetaThrottles: vi.fn().mockResolvedValue(undefined),
   claimPaceSlot: mockClaimPaceSlot,
   publicReplyCooldownRemaining: mockReplyCooldownRemaining,
   startPublicReplyCooldown: mockStartReplyCooldown,
@@ -629,6 +630,47 @@ describe("DM Worker — Full Pipeline", () => {
       { ...mockAutomation, publicReplyEnabled: true, publicReplyMessages: ["Te lo envío por DM"] },
     ]);
     mockReplyCooldownRemaining.mockResolvedValue(5 * 60 * 1000);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+  });
+
+  it("uses the escalated pause returned by startMetaCooldown", async () => {
+    const { RateLimitError } = await import("@/lib/meta/client");
+    mockStartCooldown.mockResolvedValue(80 * 60 * 1000);
+    mockSendPrivateReply.mockRejectedValue(new RateLimitError("Meta API Error 613"));
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    const [, , opts] = mockQueueAdd.mock.calls.at(-1)!;
+    expect(opts.delay).toBeGreaterThanOrEqual(80 * 60 * 1000);
+  });
+
+  it("skips the public reply while Instagram throttles the account's DMs", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, publicReplyEnabled: true, publicReplyMessages: ["Te lo envío por DM"] },
+    ]);
+    mockCooldownRemaining.mockResolvedValue(10 * 60 * 1000);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+  });
+
+  it("does not retry the public reply on a comment Instagram reports as gone", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, publicReplyEnabled: true, publicReplyMessages: ["Te lo envío por DM"] },
+    ]);
+    mockPrisma.dmLog.findUnique.mockResolvedValue({
+      status: "PENDING",
+      publicReplySentAt: null,
+      publicReplyError:
+        "Meta API Error 100: Unsupported post request. Object with ID '1' does not exist",
+    });
 
     const processor = getProcessor();
     await processor(createMockJob());

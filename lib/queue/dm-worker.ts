@@ -33,6 +33,7 @@ import {
   MAX_REQUEUE_ATTEMPTS,
   META_COOLDOWN_MS,
   claimPaceSlot,
+  clearMetaThrottles,
   metaCooldownRemaining,
   publicReplyCooldownRemaining,
   reserveDMSlot,
@@ -449,11 +450,19 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     // attempt only burns more of that budget (shared with the DMs): skip them
     // until the pause ends. A skipped public reply is retried on a later pass
     // only if the comment still needs one; the DM is what matters.
+    // Same while Instagram is throttling the account's DMs: every queued
+    // comment passes through here on each deferral, and a burst of public
+    // replies for a backlog of hundreds only drains the shared budget.
+    // A comment Instagram reports as gone (deleted / hidden) never comes back:
+    // don't keep retrying its public reply.
+    const commentGone = /does not exist/i.test(existingLog?.publicReplyError ?? "");
     if (
       automation.publicReplyEnabled &&
       replyPool.length > 0 &&
       !existingLog?.publicReplySentAt &&
-      (await publicReplyCooldownRemaining(instagramAccountId)) === 0
+      !commentGone &&
+      (await publicReplyCooldownRemaining(instagramAccountId)) === 0 &&
+      (await metaCooldownRemaining(instagramAccountId)) === 0
     ) {
       try {
         const chosen = replyPool[Math.floor(Math.random() * replyPool.length)];
@@ -802,6 +811,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           errorMessage: null,
         },
       });
+      await clearMetaThrottles(instagramAccountId).catch(() => {});
     } catch (error) {
       await releaseWorkspaceDMReservation(
         automation.workspaceId,
@@ -812,9 +822,10 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       // this comment later. A throttle never consumes the comment's private
       // reply, so it can still be delivered (Instagram allows 7 days).
       if (error instanceof RateLimitError) {
-        await startMetaCooldown(instagramAccountId);
+        const pauseMs =
+          (await startMetaCooldown(instagramAccountId)) || META_COOLDOWN_MS;
         console.log(
-          `[DM Worker] Instagram throttled ${instagramAccountId}; pausing DMs ${Math.round(META_COOLDOWN_MS / 60000)} min:`,
+          `[DM Worker] Instagram throttled ${instagramAccountId}; pausing DMs ${Math.round(pauseMs / 60000)} min:`,
           formatError(error)
         );
         if (
@@ -823,7 +834,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             automation.id,
             commentId,
             matchResult.matchedKeyword,
-            META_COOLDOWN_MS,
+            pauseMs,
             `Instagram rate limit; retry scheduled (${formatError(error).slice(0, 120)})`
           )
         ) {

@@ -35,6 +35,7 @@ import {
 } from "@/lib/meta/client";
 import { decryptToken } from "@/lib/meta/oauth";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
+import { metaCooldownRemaining } from "@/lib/utils/rate-limiter";
 
 // Only consider comments from the last few days — older ones are outside
 // Instagram's private-reply window anyway, so a DM to them would just fail.
@@ -134,6 +135,14 @@ async function sweepCampaign(
     enqueued: 0,
     errors: [],
   };
+
+  // Instagram is throttling this account: the sweep's comment reads share the
+  // budget and the queue can't send anyway. The 72 h lookback picks the
+  // comments up on the first sweep after the pause.
+  if ((await metaCooldownRemaining(account.instagramId).catch(() => 0)) > 0) {
+    stat.errors.push("Paused: Instagram is throttling this account");
+    return stat;
+  }
 
   // Decrypt the account token once per sweep.
   let accessToken = tokenCache.get(account.id);
