@@ -1133,7 +1133,14 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
 
   const dedupeId = `dm:${messageId}`;
 
+  // One reply per incoming message: when several campaigns share a keyword
+  // (the same reel posted more than once, say), only the oldest matching one
+  // answers. Otherwise the person gets the same DM once per campaign, which
+  // reads as spam and spends Instagram's send budget several times over.
+  let answered = false;
+
   for (const automation of automations) {
+    if (answered) break;
     const matchResult = automation.matchAnyWord
       ? { matched: true, matchedKeyword: null }
       : matchKeywords(
@@ -1143,6 +1150,7 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
         );
 
     if (!matchResult.matched) continue;
+    answered = true;
 
     const existingLog = await prisma.dmLog.findUnique({
       where: {

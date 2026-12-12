@@ -1132,6 +1132,19 @@ describe("DM Worker — DM keyword trigger", () => {
     expect(mockSendPrivateReply).not.toHaveBeenCalled();
   });
 
+  it("answers a DM once even when several campaigns share the keyword", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      dmTriggerAutomation,
+      { ...dmTriggerAutomation, id: "auto_b", postId: "media_b" },
+      { ...dmTriggerAutomation, id: "auto_c", postId: "media_c" },
+    ]);
+
+    const processor = getProcessor();
+    await processor(createMockMessageJob());
+
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
+  });
+
   it("should not reply when the DM text matches no keyword", async () => {
     mockMatchKeywords.mockReturnValue({ matched: false, matchedKeyword: null });
 
