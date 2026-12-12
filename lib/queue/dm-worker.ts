@@ -28,11 +28,16 @@ import {
 import { decryptToken } from "@/lib/meta/oauth";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
 import {
+  DM_FRESH_WINDOW_MS,
+  DM_MIN_INTERVAL_MS,
   MAX_REQUEUE_ATTEMPTS,
   META_COOLDOWN_MS,
+  claimPaceSlot,
   metaCooldownRemaining,
+  publicReplyCooldownRemaining,
   reserveDMSlot,
   startMetaCooldown,
+  startPublicReplyCooldown,
 } from "@/lib/utils/rate-limiter";
 import {
   releaseWorkspaceDMReservation,
@@ -70,10 +75,46 @@ async function deferComment(
   });
   await getDMQueue().add(
     "process-comment",
-    { ...job.data, requeueAttempt: attempt + 1 },
+    {
+      ...job.data,
+      firstSeenAt: job.data.firstSeenAt ?? job.timestamp,
+      requeueAttempt: attempt + 1,
+    },
     {
       delay: delayMs + Math.floor(Math.random() * 5 * 60 * 1000),
       jobId: `comment_${job.data.instagramAccountId}_${commentId}_retry_${attempt + 1}`,
+    }
+  );
+  return true;
+}
+
+// Instagram accepts a private reply up to 7 days after the comment; stop a bit
+// before so the last attempt is not wasted on an expired comment.
+const PRIVATE_REPLY_MAX_AGE_MS = 6.5 * 24 * 60 * 60 * 1000;
+
+/**
+ * The account's next send slot is taken: wait for it. Fresh comments come back
+ * right after the slot frees up (with a little jitter so they don't collide);
+ * older ones and the requeued backlog come back later, so whoever commented a
+ * minute ago is served first. Waiting never counts as a failed attempt.
+ */
+async function deferForPace(
+  job: Job<ProcessCommentJob>,
+  waitMs: number,
+  fresh: boolean
+): Promise<boolean> {
+  const firstSeenAt = job.data.firstSeenAt ?? job.timestamp;
+  if (Date.now() - firstSeenAt > PRIVATE_REPLY_MAX_AGE_MS) return false;
+  const waits = (job.data.paceWaits ?? 0) + 1;
+  const jitter = fresh
+    ? Math.floor(Math.random() * Math.max(DM_MIN_INTERVAL_MS, 5000))
+    : 2 * 60 * 1000 + Math.floor(Math.random() * 8 * 60 * 1000);
+  await getDMQueue().add(
+    "process-comment",
+    { ...job.data, firstSeenAt, paceWaits: waits },
+    {
+      delay: waitMs + jitter,
+      jobId: `comment_${job.data.instagramAccountId}_${job.data.commentId}_r${job.data.requeueAttempt ?? 0}_pace_${waits}`,
     }
   );
   return true;
@@ -404,10 +445,15 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         : automation.publicReplyMessage
           ? [automation.publicReplyMessage]
           : [];
+    // While Meta rejects public replies for the app's request limit, every new
+    // attempt only burns more of that budget (shared with the DMs): skip them
+    // until the pause ends. A skipped public reply is retried on a later pass
+    // only if the comment still needs one; the DM is what matters.
     if (
       automation.publicReplyEnabled &&
       replyPool.length > 0 &&
-      !existingLog?.publicReplySentAt
+      !existingLog?.publicReplySentAt &&
+      (await publicReplyCooldownRemaining(instagramAccountId)) === 0
     ) {
       try {
         const chosen = replyPool[Math.floor(Math.random() * replyPool.length)];
@@ -424,6 +470,9 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           data: { publicReplySentAt: new Date(), publicReplyError: null },
         });
       } catch (error) {
+        if (error instanceof RateLimitError) {
+          await startPublicReplyCooldown(instagramAccountId);
+        }
         console.error(
           "[DM Worker] Public comment reply failed:",
           formatError(error)
@@ -490,6 +539,39 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             status: "FAILED",
             matchedKeyword: matchResult.matchedKeyword,
             errorMessage: "Instagram rate limit persisted; gave up after the maximum retries",
+          },
+        });
+      }
+      continue;
+    }
+
+    // Steady pace per account (IG_DM_MIN_INTERVAL_SECONDS): bursts are what
+    // trigger Meta's 613, and each 613 stops the account for minutes.
+    const paceWaitMs = await claimPaceSlot(instagramAccountId);
+    if (paceWaitMs > 0) {
+      const firstSeenAt = job.data.firstSeenAt ?? job.timestamp;
+      const fresh =
+        requeueAttempt === 0 &&
+        !String(job.id ?? "").includes("resend") &&
+        Date.now() - firstSeenAt < DM_FRESH_WINDOW_MS;
+      if (await deferForPace(job, paceWaitMs, fresh)) {
+        await prisma.dmLog.update({
+          where: { automationId_commentId: { automationId: automation.id, commentId } },
+          data: {
+            status: "PENDING",
+            matchedKeyword: matchResult.matchedKeyword,
+            errorMessage: fresh
+              ? "Waiting for the next send slot"
+              : "Queued behind newer comments; will send when there is room",
+          },
+        });
+      } else {
+        await prisma.dmLog.update({
+          where: { automationId_commentId: { automationId: automation.id, commentId } },
+          data: {
+            status: "FAILED",
+            matchedKeyword: matchResult.matchedKeyword,
+            errorMessage: "Instagram only allows a private reply within 7 days of the comment",
           },
         });
       }
@@ -580,6 +662,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           "process-comment",
           {
             ...job.data,
+            firstSeenAt: job.data.firstSeenAt ?? job.timestamp,
             requeueAttempt: requeueAttempt + 1,
           },
           {

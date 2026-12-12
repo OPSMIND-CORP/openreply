@@ -161,6 +161,67 @@ export async function checkRateLimit(
   };
 }
 
+/**
+ * Minimum gap between two private replies of the same account. Meta throttles
+ * bursts (613) well below the hourly cap, and every throttle pauses the account
+ * for META_COOLDOWN_MS, so a steady drip delivers far more per hour than letting
+ * the worker fire as fast as the hourly counter allows. 0 = no pacing.
+ */
+export const DM_MIN_INTERVAL_MS =
+  envInt("IG_DM_MIN_INTERVAL_SECONDS", 0, 0, 3600) * 1000;
+
+/**
+ * Comments younger than this jump the line: a commenter who wrote a minute ago
+ * is still in the app waiting for the DM. Older ones drain when there is room.
+ */
+export const DM_FRESH_WINDOW_MS =
+  envInt("IG_DM_FRESH_MINUTES", 15, 1, 24 * 60) * 60 * 1000;
+
+const PACE_SCRIPT = `
+local last = tonumber(redis.call("GET", KEYS[1]) or "0")
+local now = tonumber(ARGV[1])
+local interval = tonumber(ARGV[2])
+if now - last >= interval then
+  redis.call("SET", KEYS[1], now, "PX", interval * 4)
+  return 0
+end
+return interval - (now - last)
+`;
+
+/**
+ * Take the account's next send slot. Returns 0 when this job may send now, or
+ * the milliseconds until the next free slot (the caller defers the job).
+ */
+export async function claimPaceSlot(instagramAccountId: string): Promise<number> {
+  if (DM_MIN_INTERVAL_MS <= 0) return 0;
+  const result = await getRedis().eval(
+    PACE_SCRIPT,
+    1,
+    `rate:dm:pace:${instagramAccountId}`,
+    Date.now(),
+    DM_MIN_INTERVAL_MS
+  );
+  return Math.max(0, toScriptNumber(result));
+}
+
+const replyCooldownKey = (instagramAccountId: string) =>
+  `rate:reply:cooldown:${instagramAccountId}`;
+
+/** Public comment replies hit Meta's limit: stop posting them for a while. */
+export async function startPublicReplyCooldown(
+  instagramAccountId: string,
+  ms: number = META_COOLDOWN_MS
+): Promise<void> {
+  await getRedis().set(replyCooldownKey(instagramAccountId), "1", "PX", ms);
+}
+
+export async function publicReplyCooldownRemaining(
+  instagramAccountId: string
+): Promise<number> {
+  const ttl = await getRedis().pttl(replyCooldownKey(instagramAccountId));
+  return ttl > 0 ? ttl : 0;
+}
+
 const cooldownKey = (instagramAccountId: string) => `rate:dm:cooldown:${instagramAccountId}`;
 
 /**

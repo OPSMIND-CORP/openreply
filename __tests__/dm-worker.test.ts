@@ -17,6 +17,10 @@ const {
   mockReleaseWorkspaceDMReservation,
   mockCooldownRemaining,
   mockStartCooldown,
+  mockClaimPaceSlot,
+  mockReplyCooldownRemaining,
+  mockStartReplyCooldown,
+  mockSendCommentReply,
 } = vi.hoisted(() => ({
   mockPrisma: {
     automation: {
@@ -52,6 +56,10 @@ const {
   mockReleaseWorkspaceDMReservation: vi.fn(),
   mockCooldownRemaining: vi.fn(),
   mockStartCooldown: vi.fn(),
+  mockClaimPaceSlot: vi.fn(),
+  mockReplyCooldownRemaining: vi.fn(),
+  mockStartReplyCooldown: vi.fn(),
+  mockSendCommentReply: vi.fn(),
 }));
 
 vi.mock("@/lib/db/client", () => ({
@@ -66,7 +74,7 @@ vi.mock("@/lib/meta/client", () => ({
   sendDirectMessageWithButton: mockSendDirectMessageWithButton,
   sendDirectMessage: mockSendDirectMessage,
   sendDirectMessageWithLinkButton: mockSendDirectMessageWithLinkButton,
-  sendCommentReply: vi.fn(),
+  sendCommentReply: mockSendCommentReply,
   MetaApiError: class MetaApiError extends Error {
     code: number;
     constructor(
@@ -100,6 +108,11 @@ vi.mock("@/lib/utils/rate-limiter", () => ({
   reserveDMSlot: mockReserveDMSlot,
   metaCooldownRemaining: mockCooldownRemaining,
   startMetaCooldown: mockStartCooldown,
+  claimPaceSlot: mockClaimPaceSlot,
+  publicReplyCooldownRemaining: mockReplyCooldownRemaining,
+  startPublicReplyCooldown: mockStartReplyCooldown,
+  DM_MIN_INTERVAL_MS: 30 * 1000,
+  DM_FRESH_WINDOW_MS: 15 * 60 * 1000,
   MAX_REQUEUE_ATTEMPTS: 3,
   META_COOLDOWN_MS: 20 * 60 * 1000,
 }));
@@ -198,6 +211,7 @@ function createMockJob(data: Record<string, unknown> = mockJobData) {
     data,
     id: "job_001",
     attemptsMade: 0,
+    timestamp: Date.now(),
   };
 }
 
@@ -220,6 +234,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockCooldownRemaining.mockResolvedValue(0);
   mockStartCooldown.mockResolvedValue(undefined);
+  mockClaimPaceSlot.mockResolvedValue(0);
+  mockReplyCooldownRemaining.mockResolvedValue(0);
+  mockStartReplyCooldown.mockResolvedValue(undefined);
+  mockSendCommentReply.mockResolvedValue(undefined);
 
   mockPrisma.automation.findMany.mockResolvedValue([mockAutomation]);
   mockPrisma.automation.findFirst.mockResolvedValue(null);
@@ -544,6 +562,78 @@ describe("DM Worker — Full Pipeline", () => {
       expect.objectContaining({ requeueAttempt: 1 }),
       expect.objectContaining({ delay: expect.any(Number) })
     );
+  });
+
+  it("waits for the next send slot without spending a retry (fresh comment)", async () => {
+    mockClaimPaceSlot.mockResolvedValue(12_000);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
+    const [name, data, opts] = mockQueueAdd.mock.calls.at(-1)!;
+    expect(name).toBe("process-comment");
+    expect(data).toEqual(expect.objectContaining({ paceWaits: 1 }));
+    expect(data.requeueAttempt ?? 0).toBe(0);
+    expect(opts.delay).toBeGreaterThanOrEqual(12_000);
+    expect(opts.delay).toBeLessThan(12_000 + 30_000);
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "PENDING", errorMessage: "Waiting for the next send slot" }),
+      })
+    );
+  });
+
+  it("puts older comments behind newer ones when the slot is taken", async () => {
+    mockClaimPaceSlot.mockResolvedValue(12_000);
+
+    const processor = getProcessor();
+    await processor({
+      ...createMockJob({ ...mockJobData, firstSeenAt: Date.now() - 60 * 60 * 1000 }),
+    });
+
+    const [, , opts] = mockQueueAdd.mock.calls.at(-1)!;
+    expect(opts.delay).toBeGreaterThanOrEqual(12_000 + 2 * 60 * 1000);
+  });
+
+  it("drops a comment Instagram no longer accepts a private reply for (7 days)", async () => {
+    mockClaimPaceSlot.mockResolvedValue(12_000);
+
+    const processor = getProcessor();
+    await processor(createMockJob({ ...mockJobData, firstSeenAt: Date.now() - 7 * 24 * 60 * 60 * 1000 }));
+
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: "FAILED" }) })
+    );
+  });
+
+  it("pauses public replies after Meta rejects one for the request limit", async () => {
+    const { RateLimitError } = await import("@/lib/meta/client");
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, publicReplyEnabled: true, publicReplyMessages: ["Te lo envío por DM"] },
+    ]);
+    mockSendCommentReply.mockRejectedValue(new RateLimitError("Meta API Error 368"));
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockStartReplyCooldown).toHaveBeenCalledWith("ig_456");
+    // The DM still goes out.
+    expect(mockSendPrivateReply.mock.calls.length + mockSendPrivateReplyWithLinkButton.mock.calls.length).toBeGreaterThan(0);
+  });
+
+  it("skips the public reply while it is paused", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, publicReplyEnabled: true, publicReplyMessages: ["Te lo envío por DM"] },
+    ]);
+    mockReplyCooldownRemaining.mockResolvedValue(5 * 60 * 1000);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
   });
 
   it("gives up with FAILED after the maximum number of deferrals", async () => {

@@ -33,6 +33,11 @@ export interface ProcessCommentJob {
   // from. Campaigns are bound to that post, so both ids have to be matched.
   originalMediaId?: string;
   requeueAttempt?: number;
+  // When the comment first reached the worker (ms). Carried across deferrals so
+  // fresh comments can jump the line and stale ones stop before Meta's 7 days.
+  firstSeenAt?: number;
+  // Times the comment waited for the account's next send slot (pacing).
+  paceWaits?: number;
   // Which path enqueued this comment. Recorded in the shared ProcessedComment
   // dedup store so the reconciler can tell webhook- from polling-caught comments.
   source?: CommentSource;
