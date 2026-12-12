@@ -16,10 +16,22 @@
 
 import Redis from "ioredis";
 
-const RATE_LIMIT_MAX = 750; // private replies per hour, per Meta's documented cap
+function envInt(name: string, fallback: number, min: number, max: number): number {
+  const raw = Number.parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(raw) ? Math.min(max, Math.max(min, raw)) : fallback;
+}
+
+// Meta documents 750 private replies/hour, but in practice an account can be
+// throttled (error 613) well below that — e.g. ~120-140 comments/hour on a
+// viral reel when each comment also gets a public reply. Tune per deployment.
+const RATE_LIMIT_MAX = envInt("IG_PRIVATE_REPLY_HOURLY_LIMIT", 750, 1, 750);
 const RATE_LIMIT_WINDOW = 3600; // 1 hour in seconds
 const REQUEUE_DELAY_MS = 30 * 60 * 1000; // 30 minutes
-const MAX_REQUEUE_ATTEMPTS = 3;
+// How many times a comment may be pushed back (our hourly cap or a Meta
+// throttle) before it is given up. Private replies stay possible for 7 days.
+const MAX_REQUEUE_ATTEMPTS = envInt("IG_RATE_LIMIT_MAX_REQUEUES", 3, 1, 200);
+// After Meta throttles an account, pause every DM for it this long.
+const META_COOLDOWN_MS = envInt("IG_META_COOLDOWN_MINUTES", 20, 1, 240) * 60 * 1000;
 
 let redis: Redis | null = null;
 
@@ -149,6 +161,27 @@ export async function checkRateLimit(
   };
 }
 
+const cooldownKey = (instagramAccountId: string) => `rate:dm:cooldown:${instagramAccountId}`;
+
+/**
+ * Meta throttled this account (error 613 / 4 / 17 / 32): pause every DM for it
+ * so the other queued jobs don't keep hitting the API and extend the block.
+ */
+export async function startMetaCooldown(
+  instagramAccountId: string,
+  ms: number = META_COOLDOWN_MS
+): Promise<void> {
+  await getRedis().set(cooldownKey(instagramAccountId), "1", "PX", ms);
+}
+
+/** Milliseconds left of the Meta cooldown for this account (0 = none). */
+export async function metaCooldownRemaining(
+  instagramAccountId: string
+): Promise<number> {
+  const ttl = await getRedis().pttl(cooldownKey(instagramAccountId));
+  return ttl > 0 ? ttl : 0;
+}
+
 /**
  * Atomically reserve a DM send slot for an Instagram account.
  * This is the worker-safe path; it prevents concurrent jobs from all passing
@@ -223,4 +256,4 @@ export async function resetRateLimit(
 }
 
 // Export constants for use in tests
-export { RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, REQUEUE_DELAY_MS, MAX_REQUEUE_ATTEMPTS };
+export { RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, REQUEUE_DELAY_MS, MAX_REQUEUE_ATTEMPTS, META_COOLDOWN_MS };

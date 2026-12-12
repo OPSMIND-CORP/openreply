@@ -131,6 +131,10 @@ async function handleResponse<T>(response: Response): Promise<T> {
       case 368:
       case 4:
       case 17:
+      case 32:
+      // 613 "Calls to this API have exceeded the rate limit" — what the
+      // Instagram messages endpoint returns when an account is throttled.
+      case 613:
         throw new RateLimitError(message, traceId);
       case 10:
       case 100:

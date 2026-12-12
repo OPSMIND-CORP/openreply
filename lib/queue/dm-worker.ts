@@ -27,7 +27,13 @@ import {
 } from "@/lib/meta/client";
 import { decryptToken } from "@/lib/meta/oauth";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
-import { reserveDMSlot } from "@/lib/utils/rate-limiter";
+import {
+  MAX_REQUEUE_ATTEMPTS,
+  META_COOLDOWN_MS,
+  metaCooldownRemaining,
+  reserveDMSlot,
+  startMetaCooldown,
+} from "@/lib/utils/rate-limiter";
 import {
   releaseWorkspaceDMReservation,
   reserveWorkspaceDMSend,
@@ -40,6 +46,38 @@ import {
 } from "@/lib/tracking/message";
 
 const BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 45 * 60 * 1000];
+
+/**
+ * Push a comment's DM back while Instagram throttles the account, instead of
+ * burning the job's 3 attempts and leaving it FAILED. Returns false once the
+ * comment has been pushed back MAX_REQUEUE_ATTEMPTS times (the caller then
+ * records the failure). A few minutes of jitter stop every deferred comment
+ * from retrying at the same instant.
+ */
+async function deferComment(
+  job: Job<ProcessCommentJob>,
+  automationId: string,
+  commentId: string,
+  matchedKeyword: string | null,
+  delayMs: number,
+  reason: string
+): Promise<boolean> {
+  const attempt = job.data.requeueAttempt ?? 0;
+  if (attempt >= MAX_REQUEUE_ATTEMPTS) return false;
+  await prisma.dmLog.update({
+    where: { automationId_commentId: { automationId, commentId } },
+    data: { status: "PENDING", matchedKeyword, errorMessage: reason },
+  });
+  await getDMQueue().add(
+    "process-comment",
+    { ...job.data, requeueAttempt: attempt + 1 },
+    {
+      delay: delayMs + Math.floor(Math.random() * 5 * 60 * 1000),
+      jobId: `comment_${job.data.instagramAccountId}_${commentId}_retry_${attempt + 1}`,
+    }
+  );
+  return true;
+}
 
 function formatError(error: unknown): string {
   if (error instanceof MetaApiError) {
@@ -434,6 +472,30 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       continue;
     }
 
+    // Instagram is throttling this account right now: don't add to the pile.
+    const cooldownMs = await metaCooldownRemaining(instagramAccountId);
+    if (cooldownMs > 0) {
+      const deferred = await deferComment(
+        job,
+        automation.id,
+        commentId,
+        matchResult.matchedKeyword,
+        cooldownMs,
+        "Instagram rate limit; retry scheduled"
+      );
+      if (!deferred) {
+        await prisma.dmLog.update({
+          where: { automationId_commentId: { automationId: automation.id, commentId } },
+          data: {
+            status: "FAILED",
+            matchedKeyword: matchResult.matchedKeyword,
+            errorMessage: "Instagram rate limit persisted; gave up after the maximum retries",
+          },
+        });
+      }
+      continue;
+    }
+
     const usage = await reserveWorkspaceDMSend(automation.workspaceId);
     if (!usage.allowed) {
       await prisma.dmLog.update({
@@ -662,6 +724,29 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         automation.workspaceId,
         usage.periodStart
       );
+
+      // Throttled by Instagram (613 & co.): pause the whole account and retry
+      // this comment later. A throttle never consumes the comment's private
+      // reply, so it can still be delivered (Instagram allows 7 days).
+      if (error instanceof RateLimitError) {
+        await startMetaCooldown(instagramAccountId);
+        console.log(
+          `[DM Worker] Instagram throttled ${instagramAccountId}; pausing DMs ${Math.round(META_COOLDOWN_MS / 60000)} min:`,
+          formatError(error)
+        );
+        if (
+          await deferComment(
+            job,
+            automation.id,
+            commentId,
+            matchResult.matchedKeyword,
+            META_COOLDOWN_MS,
+            `Instagram rate limit; retry scheduled (${formatError(error).slice(0, 120)})`
+          )
+        ) {
+          continue;
+        }
+      }
 
       await prisma.dmLog.update({
         where: {

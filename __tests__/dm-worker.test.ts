@@ -15,6 +15,8 @@ const {
   mockQueueAdd,
   mockReserveWorkspaceDMSend,
   mockReleaseWorkspaceDMReservation,
+  mockCooldownRemaining,
+  mockStartCooldown,
 } = vi.hoisted(() => ({
   mockPrisma: {
     automation: {
@@ -48,6 +50,8 @@ const {
   mockQueueAdd: vi.fn(),
   mockReserveWorkspaceDMSend: vi.fn(),
   mockReleaseWorkspaceDMReservation: vi.fn(),
+  mockCooldownRemaining: vi.fn(),
+  mockStartCooldown: vi.fn(),
 }));
 
 vi.mock("@/lib/db/client", () => ({
@@ -94,6 +98,10 @@ vi.mock("@/lib/utils/keyword-matcher", () => ({
 
 vi.mock("@/lib/utils/rate-limiter", () => ({
   reserveDMSlot: mockReserveDMSlot,
+  metaCooldownRemaining: mockCooldownRemaining,
+  startMetaCooldown: mockStartCooldown,
+  MAX_REQUEUE_ATTEMPTS: 3,
+  META_COOLDOWN_MS: 20 * 60 * 1000,
 }));
 
 vi.mock("@/lib/billing/usage", () => ({
@@ -210,6 +218,8 @@ function createMockPostbackJob(
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockCooldownRemaining.mockResolvedValue(0);
+  mockStartCooldown.mockResolvedValue(undefined);
 
   mockPrisma.automation.findMany.mockResolvedValue([mockAutomation]);
   mockPrisma.automation.findFirst.mockResolvedValue(null);
@@ -492,6 +502,60 @@ describe("DM Worker — Full Pipeline", () => {
         errorMessage: "API Error",
       }),
     });
+  });
+
+  it("defers instead of failing when Instagram throttles the account (613)", async () => {
+    const { RateLimitError } = await import("@/lib/meta/client");
+    mockCooldownRemaining.mockResolvedValue(0);
+    mockSendPrivateReply.mockRejectedValue(new RateLimitError("Meta API Error 613"));
+
+    const processor = getProcessor();
+    await expect(processor(createMockJob())).resolves.not.toThrow();
+
+    expect(mockStartCooldown).toHaveBeenCalled();
+    expect(mockReleaseWorkspaceDMReservation).toHaveBeenCalled();
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "PENDING" }),
+      })
+    );
+    expect(mockPrisma.dmLog.update).not.toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: "FAILED" }) })
+    );
+    const [name, data, opts] = mockQueueAdd.mock.calls.at(-1)!;
+    expect(name).toBe("process-comment");
+    expect(data).toEqual(expect.objectContaining({ requeueAttempt: 1 }));
+    expect(opts.delay).toBeGreaterThanOrEqual(20 * 60 * 1000);
+    // No second send as plain text while throttled.
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not call Instagram while the account is cooling down", async () => {
+    mockCooldownRemaining.mockResolvedValue(10 * 60 * 1000);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockSendPrivateReplyWithLinkButton).not.toHaveBeenCalled();
+    expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-comment",
+      expect.objectContaining({ requeueAttempt: 1 }),
+      expect.objectContaining({ delay: expect.any(Number) })
+    );
+  });
+
+  it("gives up with FAILED after the maximum number of deferrals", async () => {
+    mockCooldownRemaining.mockResolvedValue(10 * 60 * 1000);
+
+    const processor = getProcessor();
+    await processor(createMockJob({ ...mockJobData, requeueAttempt: 3 }));
+
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: "FAILED" }) })
+    );
   });
 
   it("should handle missing access token", async () => {
