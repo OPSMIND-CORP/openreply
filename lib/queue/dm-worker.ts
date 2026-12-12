@@ -832,7 +832,13 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       if (error instanceof RateLimitError) {
         const pauseMs =
           (await startMetaCooldown(instagramAccountId)) || META_COOLDOWN_MS;
-        const slower = await slowDownPace(instagramAccountId).catch(() => 0);
+        // Only the first throttle in a row says the pace was too fast. The
+        // later ones are single probes into a block that is still on, so they
+        // say nothing about the pace and must not keep slowing it down.
+        const firstInRow = pauseMs <= META_COOLDOWN_MS;
+        const slower = firstInRow
+          ? await slowDownPace(instagramAccountId).catch(() => 0)
+          : 0;
         console.log(
           `[DM Worker] Instagram throttled ${instagramAccountId}; pausing DMs ${Math.round(pauseMs / 60000)} min${slower ? `, then 1 DM / ${Math.round(slower / 1000)} s` : ""}:`,
           formatError(error)

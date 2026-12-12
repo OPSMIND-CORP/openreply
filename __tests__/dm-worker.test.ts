@@ -639,6 +639,28 @@ describe("DM Worker — Full Pipeline", () => {
     expect(mockSendCommentReply).not.toHaveBeenCalled();
   });
 
+  it("does not slow the pace again on a probe into a block that is still on", async () => {
+    const { RateLimitError } = await import("@/lib/meta/client");
+    const { slowDownPace } = await import("@/lib/utils/rate-limiter");
+    mockStartCooldown.mockResolvedValue(80 * 60 * 1000);
+    mockSendPrivateReply.mockRejectedValue(new RateLimitError("Meta API Error 613"));
+
+    await getProcessor()(createMockJob());
+
+    expect(slowDownPace).not.toHaveBeenCalled();
+  });
+
+  it("slows the pace on the first throttle in a row", async () => {
+    const { RateLimitError } = await import("@/lib/meta/client");
+    const { slowDownPace } = await import("@/lib/utils/rate-limiter");
+    mockStartCooldown.mockResolvedValue(20 * 60 * 1000);
+    mockSendPrivateReply.mockRejectedValue(new RateLimitError("Meta API Error 613"));
+
+    await getProcessor()(createMockJob());
+
+    expect(slowDownPace).toHaveBeenCalledWith("ig_456");
+  });
+
   it("uses the escalated pause returned by startMetaCooldown", async () => {
     const { RateLimitError } = await import("@/lib/meta/client");
     mockStartCooldown.mockResolvedValue(80 * 60 * 1000);
