@@ -627,6 +627,39 @@ describe("DM Worker — Full Pipeline", () => {
     expect(mockSendPrivateReply.mock.calls.length + mockSendPrivateReplyWithLinkButton.mock.calls.length).toBeGreaterThan(0);
   });
 
+  it("holds the public reply while the DM waits in the queue", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, publicReplyEnabled: true, publicReplyMessages: ["Te lo envío por DM"] },
+    ]);
+    mockClaimPaceSlot.mockResolvedValue(12_000);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+  });
+
+  it("posts the public reply right after the DM goes out", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, publicReplyEnabled: true, publicReplyMessages: ["Te lo envío por DM"] },
+    ]);
+    const order: string[] = [];
+    mockSendPrivateReply.mockImplementation(async () => {
+      order.push("dm");
+      return { recipient_id: "r", message_id: "m" };
+    });
+    mockSendPrivateReplyWithLinkButton.mockImplementation(async () => {
+      order.push("dm");
+      return { recipient_id: "r", message_id: "m" };
+    });
+    mockSendCommentReply.mockImplementation(async () => {
+      order.push("public");
+    });
+
+    await getProcessor()(createMockJob());
+
+    expect(order).toEqual(["dm", "public"]);
+  });
+
   it("skips the public reply while it is paused", async () => {
     mockPrisma.automation.findMany.mockResolvedValue([
       { ...mockAutomation, publicReplyEnabled: true, publicReplyMessages: ["Te lo envío por DM"] },
