@@ -185,10 +185,37 @@ export const DM_MIN_INTERVAL_MS =
 export const DM_FRESH_WINDOW_MS =
   envInt("IG_DM_FRESH_MINUTES", 15, 1, 24 * 60) * 60 * 1000;
 
+/**
+ * Adaptive pace (AIMD). The gap between two private replies starts at
+ * DM_MIN_INTERVAL_MS and moves with what Instagram tolerates for the account:
+ * a throttle widens it (×1.3), and once the account has been calm for an hour
+ * it narrows a little (×0.9, at most every 30 min). It never goes below the
+ * floor nor above the ceiling, so a viral reel drains at the fastest steady
+ * rate the account allows without hitting the multi-hour blocks that bursts
+ * trigger.
+ */
+export const DM_INTERVAL_FLOOR_MS =
+  Math.min(
+    envInt("IG_DM_INTERVAL_FLOOR_SECONDS", 26, 1, 3600) * 1000,
+    Math.max(DM_MIN_INTERVAL_MS, 1000)
+  );
+export const DM_INTERVAL_CEIL_MS =
+  Math.max(
+    envInt("IG_DM_INTERVAL_CEIL_SECONDS", 120, 1, 3600) * 1000,
+    DM_MIN_INTERVAL_MS
+  );
+const CALM_BEFORE_SPEEDUP_MS =
+  envInt("IG_DM_SPEEDUP_AFTER_MINUTES", 60, 1, 24 * 60) * 60 * 1000;
+const SPEEDUP_EVERY_MS = 30 * 60 * 1000;
+
+const intervalKey = (id: string) => `rate:dm:interval:${id}`;
+const calmKey = (id: string) => `rate:dm:calm:${id}`;
+const speedupKey = (id: string) => `rate:dm:speedup:${id}`;
+
 const PACE_SCRIPT = `
+local interval = tonumber(redis.call("GET", KEYS[2]) or ARGV[2])
 local last = tonumber(redis.call("GET", KEYS[1]) or "0")
 local now = tonumber(ARGV[1])
-local interval = tonumber(ARGV[2])
 if now - last >= interval then
   redis.call("SET", KEYS[1], now, "PX", interval * 4)
   return 0
@@ -204,12 +231,57 @@ export async function claimPaceSlot(instagramAccountId: string): Promise<number>
   if (DM_MIN_INTERVAL_MS <= 0) return 0;
   const result = await getRedis().eval(
     PACE_SCRIPT,
-    1,
+    2,
     `rate:dm:pace:${instagramAccountId}`,
+    intervalKey(instagramAccountId),
     Date.now(),
     DM_MIN_INTERVAL_MS
   );
   return Math.max(0, toScriptNumber(result));
+}
+
+/** Current gap between two DMs of the account, in milliseconds. */
+export async function currentDMInterval(instagramAccountId: string): Promise<number> {
+  const raw = await getRedis().get(intervalKey(instagramAccountId));
+  const value = raw ? Number.parseInt(raw, 10) : NaN;
+  return Number.isFinite(value) ? value : DM_MIN_INTERVAL_MS;
+}
+
+/** Next gap after a throttle: wider, capped at the ceiling. */
+export function slowerInterval(intervalMs: number): number {
+  return Math.min(DM_INTERVAL_CEIL_MS, Math.round(intervalMs * 1.3));
+}
+
+/** Next gap after a calm hour: a little narrower, never below the floor. */
+export function fasterInterval(intervalMs: number): number {
+  return Math.max(DM_INTERVAL_FLOOR_MS, Math.round(intervalMs * 0.9));
+}
+
+/** Instagram throttled the account: send more slowly from now on. */
+export async function slowDownPace(instagramAccountId: string): Promise<number> {
+  if (DM_MIN_INTERVAL_MS <= 0) return 0;
+  const next = slowerInterval(await currentDMInterval(instagramAccountId));
+  const client = getRedis();
+  await client.set(intervalKey(instagramAccountId), String(next), "EX", 7 * 24 * 3600);
+  await client.set(calmKey(instagramAccountId), "1", "PX", CALM_BEFORE_SPEEDUP_MS);
+  return next;
+}
+
+/**
+ * A DM went through. After an hour without throttles, narrow the gap a little
+ * (at most once every 30 min). Returns the new gap when it changed, else 0.
+ */
+export async function notePaceSuccess(instagramAccountId: string): Promise<number> {
+  if (DM_MIN_INTERVAL_MS <= 0) return 0;
+  const client = getRedis();
+  if ((await client.exists(calmKey(instagramAccountId))) > 0) return 0;
+  const current = await currentDMInterval(instagramAccountId);
+  const next = fasterInterval(current);
+  if (next >= current) return 0;
+  const won = await client.set(speedupKey(instagramAccountId), "1", "PX", SPEEDUP_EVERY_MS, "NX");
+  if (won !== "OK") return 0;
+  await client.set(intervalKey(instagramAccountId), String(next), "EX", 7 * 24 * 3600);
+  return next;
 }
 
 const replyCooldownKey = (instagramAccountId: string) =>

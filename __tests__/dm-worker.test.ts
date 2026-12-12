@@ -109,6 +109,8 @@ vi.mock("@/lib/utils/rate-limiter", () => ({
   metaCooldownRemaining: mockCooldownRemaining,
   startMetaCooldown: mockStartCooldown,
   clearMetaThrottles: vi.fn().mockResolvedValue(undefined),
+  notePaceSuccess: vi.fn().mockResolvedValue(0),
+  slowDownPace: vi.fn().mockResolvedValue(0),
   claimPaceSlot: mockClaimPaceSlot,
   publicReplyCooldownRemaining: mockReplyCooldownRemaining,
   startPublicReplyCooldown: mockStartReplyCooldown,

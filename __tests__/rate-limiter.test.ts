@@ -146,3 +146,15 @@ describe("metaCooldownFor", () => {
     expect(metaCooldownFor(50)).toBe(META_COOLDOWN_MAX_MS);
   });
 });
+
+describe("adaptive DM pace", () => {
+  it("widens the gap after a throttle and narrows it after calm, within bounds", async () => {
+    const { slowerInterval, fasterInterval, DM_INTERVAL_FLOOR_MS, DM_INTERVAL_CEIL_MS } =
+      await import("../lib/utils/rate-limiter");
+    expect(slowerInterval(30_000)).toBe(Math.min(DM_INTERVAL_CEIL_MS, 39_000));
+    expect(slowerInterval(DM_INTERVAL_CEIL_MS)).toBe(DM_INTERVAL_CEIL_MS);
+    expect(fasterInterval(DM_INTERVAL_FLOOR_MS)).toBe(DM_INTERVAL_FLOOR_MS);
+    expect(fasterInterval(100_000)).toBe(Math.max(DM_INTERVAL_FLOOR_MS, 90_000));
+    expect(DM_INTERVAL_FLOOR_MS).toBeLessThanOrEqual(DM_INTERVAL_CEIL_MS);
+  });
+});

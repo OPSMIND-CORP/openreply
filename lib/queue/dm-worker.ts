@@ -34,6 +34,8 @@ import {
   META_COOLDOWN_MS,
   claimPaceSlot,
   clearMetaThrottles,
+  notePaceSuccess,
+  slowDownPace,
   metaCooldownRemaining,
   publicReplyCooldownRemaining,
   reserveDMSlot,
@@ -812,6 +814,12 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         },
       });
       await clearMetaThrottles(instagramAccountId).catch(() => {});
+      const faster = await notePaceSuccess(instagramAccountId).catch(() => 0);
+      if (faster > 0) {
+        console.log(
+          `[DM Worker] ${instagramAccountId} calm for a while; pace now 1 DM / ${Math.round(faster / 1000)} s`
+        );
+      }
     } catch (error) {
       await releaseWorkspaceDMReservation(
         automation.workspaceId,
@@ -824,8 +832,9 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       if (error instanceof RateLimitError) {
         const pauseMs =
           (await startMetaCooldown(instagramAccountId)) || META_COOLDOWN_MS;
+        const slower = await slowDownPace(instagramAccountId).catch(() => 0);
         console.log(
-          `[DM Worker] Instagram throttled ${instagramAccountId}; pausing DMs ${Math.round(pauseMs / 60000)} min:`,
+          `[DM Worker] Instagram throttled ${instagramAccountId}; pausing DMs ${Math.round(pauseMs / 60000)} min${slower ? `, then 1 DM / ${Math.round(slower / 1000)} s` : ""}:`,
           formatError(error)
         );
         if (
