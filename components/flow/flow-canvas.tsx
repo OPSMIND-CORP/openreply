@@ -106,6 +106,7 @@ function InsertEdge({
             style={{
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
               pointerEvents: "all",
+              zIndex: open ? 1001 : undefined,
             }}
           >
             <button
@@ -163,7 +164,7 @@ const edgeTypes = { default: InsertEdge };
 function AutoFit({ ids }: { ids: string }) {
   const { fitView } = useReactFlow();
   useEffect(() => {
-    const t = setTimeout(() => fitView({ padding: 0.2, duration: 200 }), 0);
+    const t = setTimeout(() => fitView({ padding: "48px", maxZoom: 1, duration: 200 }), 0);
     return () => clearTimeout(t);
   }, [ids, fitView]);
   return null;
@@ -202,9 +203,12 @@ export default function FlowCanvas({
           edges={edges}
           nodeTypes={nodeTypes}
           edgeTypes={edgeTypes}
-          style={{ colorScheme: "light" }}
+          className="light"
+          style={{ colorScheme: "light", background: "#fafafa" }}
           fitView
-          fitViewOptions={{ padding: 0.2 }}
+          minZoom={0.3}
+          maxZoom={1.5}
+          fitViewOptions={{ padding: "48px", maxZoom: 1 }}
           nodesDraggable={false}
           nodesConnectable={false}
           elementsSelectable={false}
@@ -213,7 +217,7 @@ export default function FlowCanvas({
           proOptions={{ hideAttribution: true }}
           onNodeClick={(_, node) => onSelect(node.id)}
         >
-          <Background variant={BackgroundVariant.Dots} gap={20} size={1.5} color="#d4d4d8" />
+          <Background variant={BackgroundVariant.Dots} gap={20} size={1.6} color="#c4c4cc" />
           <Controls
             showInteractive={false}
             position="bottom-right"
