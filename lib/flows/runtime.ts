@@ -18,6 +18,7 @@ import {
   flowRescueJobId,
   flowStepJobId,
   getDMQueue,
+  getRedisConnection,
   type FlowEchoJob,
   type FlowRescueJob,
   type FlowStepEventJob,
@@ -53,6 +54,9 @@ function freshWhere() {
     ],
   };
 }
+
+/** The run was paused by Manuel after the step read it: the step ends quietly. */
+class PausedError extends Error {}
 
 function isUniqueViolation(err: unknown): boolean {
   return (err as { code?: unknown } | null)?.code === "P2002";
@@ -234,12 +238,12 @@ function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null)
       if (!lastInboundAt || Date.now() - lastInboundAt.getTime() > DAY_MS) return "windowClosed";
 
       // Manuel may have taken over after this step was read: re-check right
-      // before anything leaves. Throwing retries the step, which then sees PAUSED.
+      // before anything leaves. PausedError ends the step without saving or retrying.
       const live = await prisma.flowRun.findUnique({
         where: { id: row.id },
         select: { status: true },
       });
-      if (live?.status === "PAUSED") throw new Error(`Run ${row.id} is paused`);
+      if (live?.status === "PAUSED") throw new PausedError(`Run ${row.id} is paused`);
 
       // The promised resource goes out at most once per run, whatever the step count.
       if (graph.promisedResourceNodeId === nodeId) {
@@ -417,10 +421,20 @@ async function applyEvent(
         ? ev.at
         : state.lastInboundAt;
     const fx = buildEffects(row, loaded.graph, inbound);
-    let next = await advance(loaded.graph, state, ev, fx);
+    let next: RunState;
+    try {
+      next = await advance(loaded.graph, state, ev, fx);
+    } catch (err) {
+      if (err instanceof PausedError) return;
+      throw err;
+    }
     // The rescue delivers the promised resource and closes the conversation.
     if (opts.rescue && next.resourceSentAt && !state.resourceSentAt) {
-      next = { ...next, status: "ABANDONED", waitingFor: null, waitUntil: null };
+      // A run still waiting keeps waiting (the person may yet answer); only
+      // resourceSentAt changes. Anything else is closed.
+      if (state.status !== "WAITING") {
+        next = { ...next, status: "ABANDONED", waitingFor: null, waitUntil: null };
+      }
     }
     const data = stateDiff(row, next, loaded.graph);
     if (Object.keys(data).length === 0) return;
@@ -449,9 +463,15 @@ async function applyEvent(
  * (Re)arms the rescue of a run for 23 h after its last inbound message: the
  * delayed job is removed by its id and added again.
  */
-export async function scheduleRescue(runId: string, lastInboundAt: Date): Promise<void> {
+export async function scheduleRescue(
+  runId: string,
+  lastInboundAt: Date,
+  /** Re-arming from inside the running job: its own id is still taken. */
+  fromRunningJob = false
+): Promise<void> {
   const queue = getDMQueue();
-  const jobId = flowRescueJobId(runId);
+  const dueAt = lastInboundAt.getTime() + RESCUE_AFTER_MS;
+  const jobId = fromRunningJob ? `${flowRescueJobId(runId)}_${dueAt}` : flowRescueJobId(runId);
   await queue.remove(jobId).catch(() => 0);
   await queue.add(
     FLOW_RESCUE_JOB_NAME,
@@ -477,7 +497,7 @@ export async function handleFlowRescue(job: FlowRescueJob): Promise<void> {
   if (Date.now() < dueAt - 60_000) {
     // A newer message moved the deadline but the old job was still running
     // when it was removed: arm the right one.
-    await scheduleRescue(job.runId, row.lastInboundAt);
+    await scheduleRescue(job.runId, row.lastInboundAt, true);
     return;
   }
   const loaded = await loadFlowVersion(row.flowVersionId);
@@ -521,6 +541,23 @@ export async function pauseRunsForManual(
   return runs.length;
 }
 
+/** Cheap pre-check for the webhook: is there anything an echo could pause? */
+export async function hasPausableRun(instagramId: string, igUserId: string): Promise<boolean> {
+  const rowId = await accountRowId(instagramId);
+  if (!rowId) return false;
+  const run = await prisma.flowRun.findFirst({
+    where: {
+      instagramAccountId: rowId,
+      igUserId,
+      status: { in: ["ACTIVE", "WAITING"] },
+      automation: { activeFlowVersionId: { not: null } },
+      ...freshWhere(),
+    },
+    select: { id: true },
+  });
+  return Boolean(run);
+}
+
 /**
  * An echo is a message our account sent. Ours (a recorded mid, or sent by this
  * app) is ignored; anything else is Manuel writing by hand: the bot goes quiet.
@@ -531,10 +568,17 @@ export async function handleFlowEcho(job: FlowEchoJob): Promise<void> {
     select: { id: true },
   });
   if (known) return;
-  // Sent by this very app but not recorded (a phase-1 reply, the follow-up...).
-  // Inbox sends are paused by the inbox route itself, not by their echo.
+  // Every send through lib/meta/client records its mid for an hour (phase-1
+  // replies, follow-ups, inbox). Inbox sends pause the runs in their own route.
+  try {
+    if (await getRedisConnection().exists(`sentmid:${job.mid}`)) return;
+  } catch (err) {
+    console.error("[Flows] Could not look up the sent message id:", errText(err));
+  }
+  // Secondary hint only: the app id echoes carry is not confirmed yet.
   const ourApp = process.env.INSTAGRAM_APP_ID;
   if (job.appId && ourApp && job.appId === ourApp) return;
+  console.log(`[Flows] echo appId=${job.appId ?? "none"} not recognised as ours; treating as Manuel`);
   const rowId = await accountRowId(job.instagramAccountId);
   if (!rowId) return;
   await pauseRunsForManual(rowId, job.recipientId);

@@ -1,4 +1,20 @@
 import { getMetaGraphApiVersion, requireEnv } from "@/lib/env";
+import { getRedisConnection } from "@/lib/queue/client";
+
+export const SENT_MID_TTL_SECONDS = 60 * 60;
+
+/**
+ * Remembers the id of every message we send, so its echo can be told apart from
+ * Manuel typing by hand. Never throws: losing a mid must not fail a send.
+ */
+async function rememberSentMid(mid: string): Promise<void> {
+  if (!process.env.REDIS_URL) return;
+  try {
+    await getRedisConnection().set(`sentmid:${mid}`, "1", "EX", SENT_MID_TTL_SECONDS);
+  } catch (err) {
+    console.error("[Meta] Could not record the sent message id:", err instanceof Error ? err.message : err);
+  }
+}
 
 function instagramGraphBase() {
   return `https://graph.instagram.com/${getMetaGraphApiVersion()}`;
@@ -145,6 +161,8 @@ async function handleResponse<T>(response: Response): Promise<T> {
     }
   }
 
+  const mid = (data as { message_id?: unknown }).message_id;
+  if (typeof mid === "string" && mid) await rememberSentMid(mid);
   return data as T;
 }
 

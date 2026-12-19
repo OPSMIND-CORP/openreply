@@ -8,6 +8,7 @@ const {
   mockSendCommentReply,
   mockSendDirectMessage,
   mockSendDirectMessageWithButtons,
+  mockRedisExists,
 } = vi.hoisted(() => ({
   mockPrisma: {
     automation: { findMany: vi.fn(), findFirst: vi.fn() },
@@ -38,6 +39,7 @@ const {
   mockSendCommentReply: vi.fn(),
   mockSendDirectMessage: vi.fn(),
   mockSendDirectMessageWithButtons: vi.fn(),
+  mockRedisExists: vi.fn(),
 }));
 
 vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
@@ -108,7 +110,7 @@ vi.mock("@/lib/ops/worker-health", () => ({ recordWorkerAlert: vi.fn() }));
 
 vi.mock("@/lib/queue/client", () => ({
   getDMQueue: () => ({ add: mockQueueAdd, remove: vi.fn().mockResolvedValue(1) }),
-  getRedisConnection: vi.fn(),
+  getRedisConnection: () => ({ exists: mockRedisExists }),
   POSTBACK_JOB_NAME: "process-postback",
   FOLLOWUP_JOB_NAME: "process-followup",
   MESSAGE_JOB_NAME: "process-message",
@@ -251,6 +253,7 @@ beforeEach(() => {
   mockPrisma.dmLog.update.mockResolvedValue({});
   mockPrisma.operationalEvent.create.mockResolvedValue({});
   mockQueueAdd.mockResolvedValue({});
+  mockRedisExists.mockResolvedValue(0);
   mockSendPrivateReply.mockResolvedValue({ recipient_id: "u_1", message_id: "mid_first" });
   mockSendPrivateReplyWithButtons.mockResolvedValue({ recipient_id: "u_1", message_id: "mid_first" });
   mockSendCommentReply.mockResolvedValue({});
@@ -433,17 +436,24 @@ describe("Flow routing", () => {
       mockSendDirectMessageWithButtons.mockResolvedValue({ recipient_id: "u_1", message_id: "mid_res" });
     });
 
-    it("at 23 h without an answer it sends the promised resource and abandons", async () => {
+    it("at 23 h without an answer it sends the promised resource", async () => {
       mockPrisma.flowRun.findUnique.mockResolvedValue(runRow());
       await processor()(rescueJob);
 
       expect(mockSendDirectMessageWithButtons).toHaveBeenCalledTimes(1);
       expect(mockSendDirectMessageWithButtons.mock.calls[0][3]).toBe("Your guide");
-      expect(mockPrisma.flowRun.updateMany.mock.calls[0][0].data).toMatchObject({
-        status: "ABANDONED",
-        waitingFor: null,
-      });
-      expect(mockPrisma.flowRun.updateMany.mock.calls[0][0].data.resourceSentAt).toBeInstanceOf(Date);
+      // Still waiting for the answer: only resourceSentAt changes.
+      const data = mockPrisma.flowRun.updateMany.mock.calls[0][0].data;
+      expect(data.resourceSentAt).toBeInstanceOf(Date);
+      expect(data.status).toBeUndefined();
+
+      // A run that was not waiting is closed.
+      mockPrisma.flowRun.updateMany.mockClear();
+      mockPrisma.flowRun.findUnique.mockResolvedValue(
+        runRow({ status: "FAILED", waitingFor: null, waitingNodeId: null })
+      );
+      await processor()(rescueJob);
+      expect(mockPrisma.flowRun.updateMany.mock.calls[0][0].data).toMatchObject({ status: "ABANDONED" });
     });
 
     it("does not resend a resource the person already has", async () => {
@@ -482,11 +492,11 @@ describe("Flow routing", () => {
       await processor()(echoJob({}));
       expect(mockPrisma.flowRun.updateMany).not.toHaveBeenCalled();
 
-      // Unknown mid but sent by this app (e.g. a phase-1 reply): also ours.
-      vi.stubEnv("INSTAGRAM_APP_ID", "app_1");
+      // Unknown to the flow but recorded by a send in lib/meta/client (phase-1 reply): ours.
       mockPrisma.flowMessage.findFirst.mockResolvedValue(null);
-      await processor()(echoJob({ appId: "app_1" }));
-      vi.unstubAllEnvs();
+      mockRedisExists.mockResolvedValueOnce(1);
+      await processor()(echoJob({}));
+      expect(mockRedisExists).toHaveBeenCalledWith("sentmid:mid_x");
       expect(mockPrisma.flowRun.updateMany).not.toHaveBeenCalled();
     });
 

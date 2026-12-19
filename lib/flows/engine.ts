@@ -393,6 +393,10 @@ async function resume(g: FlowGraph, s: RunState, fx: EngineEffects): Promise<Run
     if (!target) return finish(s, "DONE");
     return run_(g, { ...s, status: "ACTIVE" }, target, fx);
   }
+  // Paused before its first step ran: nothing was sent yet, so run it now.
+  if (!s.waitingFor && node.type !== "wait") {
+    return run_(g, { ...s, status: "ACTIVE" }, s.nodeId, fx);
+  }
   const kind =
     node.type === "question"
       ? "reply"

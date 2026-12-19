@@ -292,6 +292,15 @@ describe("flow engine", () => {
     expect(out.status).toBe("DONE");
   });
 
+  it("resume of a run paused before its first step sends that step", async () => {
+    const f = fakeFx();
+    const paused = run({ status: "PAUSED", waitingFor: null });
+    const out = await advance(qGraph(), paused, { kind: "resume" }, f.fx);
+    expect(f.sent).toHaveLength(1);
+    expect(out.status).toBe("WAITING");
+    expect(out.waitingFor).toBe("reply");
+  });
+
   it("resume re-arms the question timer", async () => {
     const f = fakeFx();
     const w = await advance(qGraph(), run(), { kind: "start" }, f.fx);

@@ -15,6 +15,7 @@ import {
   POSTBACK_JOB_NAME,
   flowEchoJobId,
 } from "@/lib/queue/client";
+import { hasPausableRun } from "@/lib/flows/runtime";
 import { Prisma } from "@/app/generated/prisma/client";
 
 const OPENING_DM_READ_FALLBACK_DELAY_MS = 5 * 60 * 1000;
@@ -196,6 +197,7 @@ export async function POST(request: NextRequest) {
         payload as Parameters<typeof parseEchoEvents>[0]
       );
       for (const event of echoEvents) {
+        if (!(await hasPausableRun(event.instagramAccountId, event.recipientId))) continue;
         await queue.add(
           FLOW_ECHO_JOB_NAME,
           {
