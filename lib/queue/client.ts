@@ -71,17 +71,49 @@ export interface ProcessMessageJob {
   messageId: string;
   messageText: string;
   senderId: string;
+  // Set when the text is a tap on one of the flow's quick replies.
+  quickReplyPayload?: string;
+}
+
+// One step of a flow run (conversation engine). Dates travel as ISO strings.
+export type FlowStepEventJob =
+  | { kind: "start" }
+  | { kind: "reply"; text: string; quickReplyIndex?: number; nodeId?: string; at: string }
+  | { kind: "tap"; choiceIndex: number; nodeId: string; at: string }
+  | { kind: "timer"; nodeId: string; token: number }
+  | { kind: "resourceRequest"; at: string }
+  | { kind: "resume" };
+
+export interface FlowStepJob {
+  runId: string;
+  event: FlowStepEventJob;
 }
 
 export type DmQueueJob =
   | ProcessCommentJob
   | ProcessPostbackJob
   | ProcessFollowUpJob
-  | ProcessMessageJob;
+  | ProcessMessageJob
+  | FlowStepJob;
 
 export const POSTBACK_JOB_NAME = "process-postback";
 export const FOLLOWUP_JOB_NAME = "process-followup";
 export const MESSAGE_JOB_NAME = "process-message";
+export const FLOW_STEP_JOB_NAME = "flow-step";
+
+/**
+ * Deterministic id for a flow step. BullMQ forbids ":" in ids, so anything
+ * free-form (mids, node ids) goes in as base64url, which is injective.
+ */
+export function flowStepJobId(
+  runId: string,
+  stepCount: number,
+  kind: string,
+  extra?: string
+): string {
+  const tail = extra ? `_${Buffer.from(extra).toString("base64url")}` : "";
+  return `flowstep_${runId}_${stepCount}_${kind}${tail}`;
+}
 
 let dmQueue: Queue<DmQueueJob> | null = null;
 

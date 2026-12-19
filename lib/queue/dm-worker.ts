@@ -2,10 +2,12 @@ import { Worker, type Job } from "bullmq";
 import {
   getDMQueue,
   getRedisConnection,
+  FLOW_STEP_JOB_NAME,
   MESSAGE_JOB_NAME,
   POSTBACK_JOB_NAME,
   FOLLOWUP_JOB_NAME,
   type DmQueueJob,
+  type FlowStepJob,
   type ProcessCommentJob,
   type ProcessMessageJob,
   type ProcessPostbackJob,
@@ -15,14 +17,13 @@ import { prisma } from "@/lib/db/client";
 import {
   MetaApiError,
   RateLimitError,
-  TokenExpiredError,
   getUserFollowStatus,
   sendCommentReply,
   sendDirectMessage,
   sendDirectMessageWithButton,
-  sendDirectMessageWithLinkButton,
   sendPrivateReply,
   sendPrivateReplyWithButton,
+  sendPrivateReplyWithButtons,
   sendPrivateReplyWithLinkButton,
 } from "@/lib/meta/client";
 import { decryptToken } from "@/lib/meta/oauth";
@@ -48,7 +49,6 @@ import {
 } from "@/lib/billing/usage";
 import { recordWorkerAlert } from "@/lib/ops/worker-health";
 import {
-  buildTrackedUrl,
   renderMessageWithTracking,
   renderMessageWithoutLink,
 } from "@/lib/tracking/message";
@@ -66,6 +66,25 @@ import {
   recordRunStep,
   type LoadedFlow,
 } from "@/lib/flows/store";
+
+import {
+  buildInlineLinkFallback,
+  buildLinkButtons,
+  isTemplateRejection,
+  sendRevealDirectMessage,
+} from "@/lib/flows/reveal";
+
+import {
+  firstBlockNeedsFollowCheck,
+  handleFlowStep,
+  hasOpenFlowRun,
+  noteInbound,
+  recordFirstSend,
+  routeFlowTap,
+  routeInboundToRun,
+  startRunFromComment,
+  type FirstSend,
+} from "@/lib/flows/runtime";
 
 const BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 45 * 60 * 1000];
 
@@ -167,140 +186,6 @@ function formatError(error: unknown): string {
     return error.message;
   }
   return "Unknown error";
-}
-
-// Meta rejections that a plain-text retry cannot fix: the send was refused for
-// the conversation, not for the button template. Retrying as text just burns
-// the attempt and — worse — overwrites the real error with a misleading one
-// ("invalid for a private reply", because the first attempt already used up the
-// comment's single allowed private reply).
-const NON_TEMPLATE_REJECTIONS = [
-  /outside of allowed window/i,
-  /invalid for a private reply/i,
-  /requested user cannot be found/i,
-];
-
-function isTemplateRejection(error: unknown): boolean {
-  if (error instanceof TokenExpiredError || error instanceof RateLimitError) {
-    return false;
-  }
-  const message = error instanceof Error ? error.message : "";
-  return !NON_TEMPLATE_REJECTIONS.some((pattern) => pattern.test(message));
-}
-
-type WorkerTrackedLink = {
-  slug: string;
-  label: string | null;
-  destinationUrl: string;
-};
-
-/**
- * Build the tappable link buttons for a DM. The first link uses the campaign's
- * `linkButtonLabel`; each additional link uses its own stored `label`. Capped at
- * Meta's 3-button limit for a button template.
- */
-function buildLinkButtons(
-  trackedLinks: WorkerTrackedLink[],
-  primaryLabel: string | null
-): { title: string; url: string }[] {
-  return trackedLinks.slice(0, 3).map((link, index) => ({
-    url: buildTrackedUrl(link.slug),
-    title: (index === 0 ? primaryLabel : link.label) || link.label || "Open link",
-  }));
-}
-
-/**
- * Fallback text when Meta rejects the button template: render the primary link
- * inline, then append any extra tracked URLs on their own lines so no link is
- * lost.
- */
-function buildInlineLinkFallback(
-  message: string,
-  commenterName: string | null | undefined,
-  trackedLinks: WorkerTrackedLink[],
-  bodyText: string
-): string {
-  const base =
-    renderMessageWithTracking({ message, commenterName, trackedLinks }) ||
-    bodyText;
-  const extraUrls = trackedLinks.slice(1).map((link) => buildTrackedUrl(link.slug));
-  return extraUrls.length > 0 ? `${base}\n${extraUrls.join("\n")}` : base;
-}
-
-type RevealAutomation = {
-  trackedLinks: WorkerTrackedLink[];
-  instagramAccount: { instagramId: string };
-};
-
-/**
- * Deliver a campaign's reveal message as a direct message. Shared by the
- * button-tap (postback) path and the DM keyword-trigger path — both already
- * have an open conversation with the user, so neither uses a private reply.
- */
-async function sendRevealDirectMessage(
-  accessToken: string,
-  automation: RevealAutomation,
-  text: string,
-  linkButtonLabel: string | null,
-  userId: string,
-  commenterName: string | null,
-  context: string
-): Promise<void> {
-  if (automation.trackedLinks.length === 0) {
-    await sendDirectMessage(
-      accessToken,
-      automation.instagramAccount.instagramId,
-      userId,
-      renderMessageWithTracking({
-        message: text,
-        commenterName,
-        trackedLinks: automation.trackedLinks,
-      })
-    );
-    return;
-  }
-
-  // Try button template first; if Meta rejects it, fall back to inline links.
-  const bodyText =
-    renderMessageWithoutLink({
-      message: text,
-      commenterName,
-    }) || "Here's your link:";
-  const buttons = buildLinkButtons(automation.trackedLinks, linkButtonLabel);
-
-  try {
-    await sendDirectMessageWithLinkButton(
-      accessToken,
-      automation.instagramAccount.instagramId,
-      userId,
-      bodyText,
-      buttons
-    );
-  } catch (buttonError) {
-    // A closed messaging window rejects the text retry too, so don't let it
-    // overwrite the original error with a misleading one.
-    if (!isTemplateRejection(buttonError)) throw buttonError;
-
-    console.log(
-      `[DM Worker] Button template rejected in ${context}, falling back to inline link:`,
-      formatError(buttonError)
-    );
-    try {
-      await sendDirectMessage(
-        accessToken,
-        automation.instagramAccount.instagramId,
-        userId,
-        buildInlineLinkFallback(
-          text,
-          commenterName,
-          automation.trackedLinks,
-          bodyText
-        )
-      );
-    } catch {
-      throw buttonError;
-    }
-  }
 }
 
 async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
@@ -544,6 +429,25 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       continue;
     }
 
+    // Campaigns with their own graph: someone who already has a conversation
+    // open here is not restarted and gets no second private reply; only the
+    // public reply goes out.
+    const isGraph = Boolean(automation.activeFlowVersionId);
+    if (isGraph && (await hasOpenFlowRun(automation.id, commenterId))) {
+      await prisma.dmLog.update({
+        where: {
+          automationId_commentId: { automationId: automation.id, commentId },
+        },
+        data: {
+          status: "SKIPPED_DEDUP",
+          matchedKeyword: matchResult.matchedKeyword,
+          errorMessage: "Repeated comment: the conversation is still open",
+        },
+      });
+      await postPublicReply();
+      continue;
+    }
+
     // Meta allows exactly ONE private reply per comment, ever — across every
     // campaign. When several campaigns match the same comment (duplicated
     // campaigns, or an any-post campaign overlapping a post-specific one), only
@@ -737,13 +641,46 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     // status at comment time: confirmed followers get the link now, everyone
     // else gets the "follow me first" prompt (re-verified on tap).
     let follows: boolean | null = null;
-    if (needsFollowCheck(flow.graph, "comment")) {
+    if (
+      isGraph
+        ? firstBlockNeedsFollowCheck(flow.graph)
+        : needsFollowCheck(flow.graph, "comment")
+    ) {
       follows = await getUserFollowStatus(accessToken, commenterId);
     }
-    const plan = entryPlan(flow.graph, automation.id, "comment", follows);
+    const plan = isGraph
+      ? null
+      : entryPlan(flow.graph, automation.id, "comment", follows);
 
     try {
-      if (plan.kind === "opening") {
+      let graphFirst: FirstSend | null = null;
+      let graphMid: string | undefined;
+      if (isGraph) {
+        const started = await startRunFromComment({
+          automation,
+          flow,
+          igUserId: commenterId,
+          commenterName: commenterName ?? null,
+          follows,
+        });
+        if ("error" in started) throw new Error(started.error);
+        graphFirst = started;
+        const reply = started.buttons.length
+          ? await sendPrivateReplyWithButtons(
+              accessToken,
+              automation.instagramAccount.instagramId,
+              commentId,
+              started.text,
+              started.buttons
+            )
+          : await sendPrivateReply(
+              accessToken,
+              automation.instagramAccount.instagramId,
+              commentId,
+              started.text
+            );
+        graphMid = reply?.message_id;
+      } else if (plan?.kind === "opening") {
         const openingText = renderMessageWithTracking({
           message: plan.text,
           commenterName,
@@ -757,7 +694,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           plan.buttonLabel,
           plan.payload
         );
-      } else if (plan.kind === "followPrompt") {
+      } else if (plan?.kind === "followPrompt") {
         const promptText = renderMessageWithoutLink({
           message: plan.text,
           commenterName,
@@ -770,7 +707,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           plan.buttonLabel,
           plan.payload
         );
-      } else if (automation.trackedLinks.length > 0) {
+      } else if (plan && automation.trackedLinks.length > 0) {
         // Try button template first; if Meta rejects it, fall back to inline links.
         const bodyText =
           renderMessageWithoutLink({
@@ -820,7 +757,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             throw buttonError;
           }
         }
-      } else {
+      } else if (plan) {
         const dmMessage = renderMessageWithTracking({
           message: plan.text,
           commenterName,
@@ -855,16 +792,25 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           `[DM Worker] ${instagramAccountId} calm for a while; pace now 1 DM / ${Math.round(faster / 1000)} s`
         );
       }
-      await recordRunStep({
-        workspaceId: automation.workspaceId,
-        automationId: automation.id,
-        instagramAccountId: automation.instagramAccountId,
-        igUserId: commenterId,
-        flowVersionId: flow.versionId,
-        nodeId: plan.nodeId,
-        status: runStatusAfter(plan, flow),
-        entry: true,
-      });
+      if (graphFirst) {
+        await recordFirstSend(graphFirst, {
+          automation,
+          igUserId: commenterId,
+          commenterName: commenterName ?? null,
+          mid: graphMid,
+        });
+      } else if (plan) {
+        await recordRunStep({
+          workspaceId: automation.workspaceId,
+          automationId: automation.id,
+          instagramAccountId: automation.instagramAccountId,
+          igUserId: commenterId,
+          flowVersionId: flow.versionId,
+          nodeId: plan.nodeId,
+          status: runStatusAfter(plan, flow),
+          entry: true,
+        });
+      }
     } catch (error) {
       await releaseWorkspaceDMReservation(
         automation.workspaceId,
@@ -928,6 +874,14 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
  */
 async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   const { instagramAccountId, userId, payload, fallback } = job.data;
+
+  // Buttons of a graph conversation go straight to their run.
+  if (payload.startsWith("flow:")) {
+    await routeFlowTap({ instagramAccountId, userId, payload, mid: job.data.mid });
+    return;
+  }
+  // Any other tap still counts as the person being active (24 h window).
+  await touchInbound(instagramAccountId, userId);
 
   const isFollowCheck = payload.startsWith("followcheck:");
   if (!isFollowCheck && !payload.startsWith("reveal:")) return;
@@ -1229,6 +1183,20 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
 async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   const { instagramAccountId, messageId, messageText, senderId } = job.data;
 
+  // Someone with a conversation waiting for their answer: the message belongs
+  // to it and never fires another campaign's keyword.
+  if (
+    await routeInboundToRun({
+      instagramAccountId,
+      senderId,
+      messageId,
+      text: messageText,
+      quickReplyPayload: job.data.quickReplyPayload,
+    })
+  ) {
+    return;
+  }
+
   const automations = await prisma.automation.findMany({
     where: {
       dmTriggerEnabled: true,
@@ -1490,7 +1458,22 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   }
 }
 
+async function touchInbound(instagramId: string, userId: string): Promise<void> {
+  try {
+    const acc = await prisma.instagramAccount.findUnique({
+      where: { instagramId },
+      select: { id: true },
+    });
+    if (acc) await noteInbound(acc.id, userId, new Date());
+  } catch (err) {
+    console.error("[DM Worker] Could not update lastInboundAt:", formatError(err));
+  }
+}
+
 async function processJob(job: Job<DmQueueJob>): Promise<void> {
+  if (job.name === FLOW_STEP_JOB_NAME) {
+    return handleFlowStep((job as Job<FlowStepJob>).data);
+  }
   if (job.name === POSTBACK_JOB_NAME) {
     return processPostback(job as Job<ProcessPostbackJob>);
   }
@@ -1508,7 +1491,8 @@ async function recordWorkerFailure(
   error: Error
 ) {
   try {
-    const instagramAccountId = job?.data.instagramAccountId;
+    const instagramAccountId =
+      job && "instagramAccountId" in job.data ? job.data.instagramAccountId : undefined;
     const commentId =
       job && "commentId" in job.data ? job.data.commentId : null;
     const account = instagramAccountId

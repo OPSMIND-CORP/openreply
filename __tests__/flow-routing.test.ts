@@ -1,0 +1,329 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+
+const {
+  mockPrisma,
+  mockQueueAdd,
+  mockSendPrivateReply,
+  mockSendPrivateReplyWithButtons,
+  mockSendCommentReply,
+} = vi.hoisted(() => ({
+  mockPrisma: {
+    automation: { findMany: vi.fn(), findFirst: vi.fn() },
+    dmLog: {
+      findUnique: vi.fn(),
+      findFirst: vi.fn(),
+      upsert: vi.fn(),
+      update: vi.fn(),
+      create: vi.fn(),
+    },
+    instagramAccount: { findUnique: vi.fn() },
+    operationalEvent: { create: vi.fn() },
+    flowRun: {
+      findFirst: vi.fn(),
+      create: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn(),
+    },
+    flowMessage: { create: vi.fn(), delete: vi.fn() },
+    lead: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
+    trackedLink: { findMany: vi.fn() },
+  },
+  mockQueueAdd: vi.fn(),
+  mockSendPrivateReply: vi.fn(),
+  mockSendPrivateReplyWithButtons: vi.fn(),
+  mockSendCommentReply: vi.fn(),
+}));
+
+vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
+
+vi.mock("@/lib/meta/client", () => {
+  class MetaApiError extends Error {
+    constructor(public code: number, _s: unknown, _t: unknown, message: string) {
+      super(message);
+    }
+  }
+  return {
+    MetaApiError,
+    TokenExpiredError: class extends MetaApiError {},
+    RateLimitError: class extends MetaApiError {},
+    PermissionError: class extends MetaApiError {},
+    sendPrivateReply: mockSendPrivateReply,
+    sendPrivateReplyWithButtons: mockSendPrivateReplyWithButtons,
+    sendPrivateReplyWithButton: vi.fn(),
+    sendPrivateReplyWithLinkButton: vi.fn(),
+    sendDirectMessage: vi.fn(),
+    sendDirectMessageWithButton: vi.fn(),
+    sendDirectMessageWithButtons: vi.fn(),
+    sendDirectMessageWithLinkButton: vi.fn(),
+    sendDirectMessageWithQuickReplies: vi.fn(),
+    getUserFollowStatus: vi.fn().mockResolvedValue(true),
+    sendCommentReply: mockSendCommentReply,
+  };
+});
+
+vi.mock("@/lib/meta/oauth", () => ({ decryptToken: () => "token" }));
+
+vi.mock("@/lib/utils/rate-limiter", () => ({
+  reserveDMSlot: vi.fn().mockResolvedValue({
+    allowed: true,
+    currentCount: 1,
+    remainingDMs: 100,
+    shouldRequeue: false,
+    requeueDelayMs: 0,
+    shouldSkip: false,
+    reserved: true,
+  }),
+  metaCooldownRemaining: vi.fn().mockResolvedValue(0),
+  startMetaCooldown: vi.fn(),
+  clearMetaThrottles: vi.fn().mockResolvedValue(undefined),
+  notePaceSuccess: vi.fn().mockResolvedValue(0),
+  slowDownPace: vi.fn().mockResolvedValue(0),
+  claimPaceSlot: vi.fn().mockResolvedValue(0),
+  publicReplyCooldownRemaining: vi.fn().mockResolvedValue(0),
+  startPublicReplyCooldown: vi.fn(),
+  DM_MIN_INTERVAL_MS: 30_000,
+  DM_FRESH_WINDOW_MS: 900_000,
+  MAX_REQUEUE_ATTEMPTS: 3,
+  META_COOLDOWN_MS: 1_200_000,
+}));
+
+vi.mock("@/lib/billing/usage", () => ({
+  reserveWorkspaceDMSend: vi.fn().mockResolvedValue({
+    allowed: true,
+    reserved: true,
+    remaining: 100,
+    limit: 2000,
+    periodStart: new Date("2026-05-01T00:00:00.000Z"),
+  }),
+  releaseWorkspaceDMReservation: vi.fn(),
+}));
+
+vi.mock("@/lib/ops/worker-health", () => ({ recordWorkerAlert: vi.fn() }));
+
+vi.mock("@/lib/queue/client", () => ({
+  getDMQueue: () => ({ add: mockQueueAdd }),
+  getRedisConnection: vi.fn(),
+  POSTBACK_JOB_NAME: "process-postback",
+  FOLLOWUP_JOB_NAME: "process-followup",
+  MESSAGE_JOB_NAME: "process-message",
+  FLOW_STEP_JOB_NAME: "flow-step",
+  flowStepJobId: (runId: string, step: number, kind: string, extra?: string) =>
+    `flowstep_${runId}_${step}_${kind}${extra ? `_${extra}` : ""}`,
+}));
+
+const graph = {
+  schema: 1,
+  start: "trigger",
+  nodes: {
+    trigger: {
+      type: "trigger",
+      data: {
+        keywords: ["GUIDE"],
+        wholeWordMatch: true,
+        matchAnyWord: false,
+        postId: "media_101",
+        matchAnyPost: false,
+        pendingNextReel: false,
+        dmTriggerEnabled: false,
+        publicReply: { enabled: true, messages: ["Check your DMs"] },
+      },
+      out: { next: "m1" },
+    },
+    m1: {
+      type: "message",
+      data: { text: "Hi {username}", links: [], choices: [{ label: "Yes" }] },
+      out: { choice0: "end" },
+    },
+    end: { type: "end", data: {}, out: {} },
+  },
+};
+
+vi.mock("@/lib/flows/store", async () => {
+  const { automationToGraph } = await import("../lib/flows/convert");
+  return {
+    loadActiveFlow: vi.fn(async (a: Parameters<typeof automationToGraph>[0] & { activeFlowVersionId?: string }) => ({
+      versionId: a.activeFlowVersionId ? "v_graph" : "v_active",
+      graph: a.activeFlowVersionId ? graph : automationToGraph(a),
+    })),
+    loadFlowVersion: vi.fn(),
+    findOpenRun: vi.fn().mockResolvedValue(null),
+    recordRunStep: vi.fn(),
+  };
+});
+
+vi.mock("bullmq", () => ({
+  Worker: function (_n: string, processor: unknown) {
+    (global as Record<string, unknown>).__flowWorkerProcessor = processor;
+    return { on: vi.fn(), close: vi.fn() };
+  },
+}));
+
+import { createDMWorker } from "../lib/queue/dm-worker";
+
+type Processor = (job: Record<string, unknown>) => Promise<void>;
+function processor(): Processor {
+  createDMWorker();
+  return (global as Record<string, unknown>).__flowWorkerProcessor as Processor;
+}
+
+const baseAutomation = {
+  id: "auto_1",
+  workspaceId: "ws_1",
+  instagramAccountId: "row_1",
+  postId: "media_101",
+  keywords: ["GUIDE"],
+  dmMessage: "Here you go",
+  isActive: true,
+  wholeWordMatch: true,
+  matchAnyPost: false,
+  matchAnyWord: false,
+  openingDmEnabled: false,
+  openingDmMessage: null,
+  openingDmButtonLabel: null,
+  linkButtonLabel: null,
+  publicReplyEnabled: true,
+  publicReplyMessage: "Check your DMs",
+  publicReplyMessages: ["Check your DMs"],
+  activeFlowVersionId: null as string | null,
+  instagramAccount: { id: "row_1", instagramId: "ig_1", accessToken: "enc" },
+  workspace: { id: "ws_1" },
+  trackedLinks: [],
+};
+
+const commentJob = {
+  data: {
+    instagramAccountId: "ig_1",
+    commentId: "c_1",
+    commentText: "GUIDE",
+    commenterId: "u_1",
+    commenterName: "ana",
+    mediaId: "media_101",
+  },
+  id: "job_c1",
+  attemptsMade: 0,
+  timestamp: Date.now(),
+};
+
+function messageJob(mid: string, text: string) {
+  return {
+    name: "process-message",
+    id: `job_${mid}`,
+    attemptsMade: 0,
+    data: { instagramAccountId: "ig_1", messageId: mid, messageText: text, senderId: "u_1" },
+  };
+}
+
+const waitingRun = {
+  id: "run_1",
+  currentNodeId: "q1",
+  stepCount: 2,
+  automation: { keywords: ["GUIDE"], wholeWordMatch: true, matchAnyWord: false },
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mockPrisma.instagramAccount.findUnique.mockResolvedValue({ id: "row_1", workspaceId: "ws_1" });
+  mockPrisma.flowRun.findFirst.mockResolvedValue(null);
+  mockPrisma.flowRun.create.mockResolvedValue({});
+  mockPrisma.flowRun.update.mockResolvedValue({});
+  mockPrisma.flowRun.updateMany.mockResolvedValue({ count: 0 });
+  mockPrisma.flowMessage.create.mockResolvedValue({ id: "fm_1" });
+  mockPrisma.lead.findUnique.mockResolvedValue(null);
+  mockPrisma.lead.create.mockResolvedValue({});
+  mockPrisma.automation.findMany.mockResolvedValue([]);
+  mockPrisma.dmLog.findUnique.mockResolvedValue(null);
+  mockPrisma.dmLog.findFirst.mockResolvedValue(null);
+  mockPrisma.dmLog.create.mockResolvedValue({});
+  mockPrisma.dmLog.update.mockResolvedValue({});
+  mockPrisma.operationalEvent.create.mockResolvedValue({});
+  mockQueueAdd.mockResolvedValue({});
+  mockSendPrivateReply.mockResolvedValue({ recipient_id: "u_1", message_id: "mid_first" });
+  mockSendPrivateReplyWithButtons.mockResolvedValue({ recipient_id: "u_1", message_id: "mid_first" });
+  mockSendCommentReply.mockResolvedValue({});
+});
+
+describe("Flow routing", () => {
+  it("a DM from someone with a run waiting goes to the run and fires no keyword", async () => {
+    mockPrisma.flowRun.findFirst.mockResolvedValue(waitingRun);
+    await processor()(messageJob("mid_a", "GUIDE please"));
+
+    // No campaign was looked up, nothing was sent.
+    expect(mockPrisma.automation.findMany).not.toHaveBeenCalled();
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    const flowJobs = mockQueueAdd.mock.calls.filter((c) => c[0] === "flow-step");
+    const kinds = flowJobs.map((c) => c[1].event.kind).sort();
+    // The reply, plus the resource request because it contains the keyword.
+    expect(kinds).toEqual(["reply", "resourceRequest"]);
+    expect(flowJobs.find((c) => c[1].event.kind === "reply")![1]).toMatchObject({
+      runId: "run_1",
+      event: { text: "GUIDE please", nodeId: "q1" },
+    });
+  });
+
+  it("the same mid does not advance the run twice", async () => {
+    mockPrisma.flowRun.findFirst.mockResolvedValue(waitingRun);
+    const p = processor();
+    await p(messageJob("mid_b", "yes"));
+    mockPrisma.flowMessage.create.mockRejectedValueOnce(Object.assign(new Error("dup"), { code: "P2002" }));
+    await p(messageJob("mid_b", "yes"));
+
+    const flowJobs = mockQueueAdd.mock.calls.filter((c) => c[0] === "flow-step");
+    expect(flowJobs).toHaveLength(1);
+    // The inbound is stored under in:<mid>, so the unique key is what dedupes.
+    expect(mockPrisma.flowMessage.create.mock.calls[0][0].data).toMatchObject({
+      direction: "IN",
+      nodeId: "in:mid_b",
+    });
+  });
+
+  it("a repeated comment with the conversation open only posts the public reply", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...baseAutomation, activeFlowVersionId: "v_graph" },
+    ]);
+    mockPrisma.flowRun.findFirst.mockResolvedValue({ id: "run_open" });
+    await processor()(commentJob);
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockSendPrivateReplyWithButtons).not.toHaveBeenCalled();
+    expect(mockPrisma.flowRun.create).not.toHaveBeenCalled();
+    expect(mockSendCommentReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("a graph campaign sends its first message through the shell and stores the mid", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...baseAutomation, activeFlowVersionId: "v_graph" },
+    ]);
+    await processor()(commentJob);
+
+    expect(mockSendPrivateReplyWithButtons).toHaveBeenCalledTimes(1);
+    const [, , , text, buttons] = mockSendPrivateReplyWithButtons.mock.calls[0];
+    expect(text).toBe("Hi ana");
+    expect(buttons[0]).toMatchObject({ type: "postback", title: "Yes" });
+    expect(buttons[0].payload).toMatch(/^flow:.+:m1:0$/);
+    expect(mockPrisma.flowMessage.create.mock.calls[0][0].data).toMatchObject({
+      direction: "OUT",
+      nodeId: "m1",
+      mid: "mid_first",
+    });
+    expect(mockPrisma.flowRun.update.mock.calls[0][0].data).toMatchObject({
+      status: "WAITING",
+      waitingFor: "tap",
+      currentNodeId: "m1",
+    });
+  });
+
+  it("campaigns without their own graph keep the phase-1 path", async () => {
+    // A DM with nobody waiting falls through to the keyword campaigns...
+    mockPrisma.automation.findMany.mockResolvedValue([]);
+    await processor()(messageJob("mid_c", "hello"));
+    expect(mockPrisma.automation.findMany).toHaveBeenCalledTimes(1);
+
+    // ...and a comment on a campaign with no activeFlowVersionId sends the
+    // private reply from its columns without creating a run.
+    mockPrisma.automation.findMany.mockResolvedValue([baseAutomation]);
+    await processor()(commentJob);
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+    expect(mockSendPrivateReplyWithButtons).not.toHaveBeenCalled();
+    expect(mockPrisma.flowRun.create).not.toHaveBeenCalled();
+  });
+});

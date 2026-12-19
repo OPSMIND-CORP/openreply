@@ -82,6 +82,7 @@ interface WebhookEntry {
       is_echo?: boolean;
       is_deleted?: boolean;
       is_unsupported?: boolean;
+      quick_reply?: { payload?: string };
       attachments?: Array<{ type?: string }>;
     };
   }>;
@@ -92,6 +93,8 @@ export interface WebhookMessageEvent {
   messageId: string;
   messageText: string;
   senderId: string;
+  /** Present when the text is a tap on one of our quick replies. */
+  quickReplyPayload?: string;
 }
 
 export interface WebhookPostbackEvent {
@@ -233,6 +236,9 @@ export function parseMessageEvents(
         messageId,
         messageText: text,
         senderId,
+        ...(message.quick_reply?.payload
+          ? { quickReplyPayload: message.quick_reply.payload }
+          : {}),
       });
     }
   }

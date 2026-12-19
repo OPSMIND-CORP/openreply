@@ -143,6 +143,20 @@ vi.mock("@/lib/queue/client", () => ({
   POSTBACK_JOB_NAME: "process-postback",
   FOLLOWUP_JOB_NAME: "process-followup",
   MESSAGE_JOB_NAME: "process-message",
+  FLOW_STEP_JOB_NAME: "flow-step",
+}));
+
+// The conversation engine's runtime is covered in flow-routing.test.ts; for
+// campaigns without their own graph it must stay out of the way.
+vi.mock("@/lib/flows/runtime", () => ({
+  routeInboundToRun: vi.fn().mockResolvedValue(false),
+  routeFlowTap: vi.fn().mockResolvedValue(false),
+  noteInbound: vi.fn().mockResolvedValue(undefined),
+  handleFlowStep: vi.fn(),
+  hasOpenFlowRun: vi.fn().mockResolvedValue(false),
+  firstBlockNeedsFollowCheck: vi.fn().mockReturnValue(false),
+  startRunFromComment: vi.fn(),
+  recordFirstSend: vi.fn(),
 }));
 
 // The flow store talks to Postgres; the worker tests use the real converter so

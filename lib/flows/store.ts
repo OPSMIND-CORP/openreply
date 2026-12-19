@@ -17,8 +17,17 @@ function isUniqueViolation(err: unknown): boolean {
  * Las versiones se crean de forma perezosa: una por cada `updatedAt` distinto.
  */
 export async function loadActiveFlow(
-  a: Partial<ConvertibleAutomation> & { id: string; updatedAt?: Date },
+  a: Partial<ConvertibleAutomation> & {
+    id: string;
+    updatedAt?: Date;
+    /** Campaigns saved from the canvas: the graph is the source of truth. */
+    activeFlowVersionId?: string | null;
+  },
 ): Promise<LoadedFlow> {
+  if (a.activeFlowVersionId) {
+    const own = await loadFlowVersion(a.activeFlowVersionId);
+    if (own) return own;
+  }
   if (!a.updatedAt) {
     return { versionId: "unsaved", graph: automationToGraph(a) };
   }

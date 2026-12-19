@@ -407,6 +407,116 @@ export async function sendDirectMessageWithLinkButton(
   return handleResponse(response);
 }
 
+/** A button in a template message: a postback we receive back, or a web link. */
+export type TemplateButton =
+  | { type: "postback"; title: string; payload: string }
+  | { type: "web_url"; title: string; url: string };
+
+function toTemplateButtons(buttons: TemplateButton[]) {
+  return buttons.slice(0, 3).map((b) =>
+    b.type === "postback"
+      ? { type: "postback", title: b.title.slice(0, 20), payload: b.payload }
+      : { type: "web_url", title: b.title.slice(0, 20), url: b.url }
+  );
+}
+
+async function postTemplateButtons(
+  accessToken: string,
+  instagramAccountId: string,
+  recipient: { id: string } | { comment_id: string },
+  text: string,
+  buttons: TemplateButton[]
+): Promise<{ recipient_id: string; message_id: string }> {
+  const response = await fetch(
+    `${instagramGraphBase()}/${instagramAccountId}/messages`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        recipient,
+        message: {
+          attachment: {
+            type: "template",
+            payload: {
+              template_type: "button",
+              text: text.slice(0, 640),
+              buttons: toTemplateButtons(buttons),
+            },
+          },
+        },
+      }),
+    }
+  );
+  return handleResponse(response);
+}
+
+/** Button template with up to 3 buttons, postbacks and links mixed (flow engine). */
+export function sendDirectMessageWithButtons(
+  accessToken: string,
+  instagramAccountId: string,
+  userId: string,
+  text: string,
+  buttons: TemplateButton[]
+) {
+  return postTemplateButtons(accessToken, instagramAccountId, { id: userId }, text, buttons);
+}
+
+/** Same as above for the private reply to a comment (first message of a flow). */
+export function sendPrivateReplyWithButtons(
+  accessToken: string,
+  instagramAccountId: string,
+  commentId: string,
+  text: string,
+  buttons: TemplateButton[]
+) {
+  return postTemplateButtons(
+    accessToken,
+    instagramAccountId,
+    { comment_id: commentId },
+    text,
+    buttons
+  );
+}
+
+/**
+ * Direct message with quick replies (up to 13, titles up to 20 chars). Tapping
+ * one arrives as a normal message whose `quick_reply.payload` is `payload`.
+ */
+export async function sendDirectMessageWithQuickReplies(
+  accessToken: string,
+  instagramAccountId: string,
+  userId: string,
+  text: string,
+  choices: { title: string; payload: string }[]
+): Promise<{ recipient_id: string; message_id: string }> {
+  const response = await fetch(
+    `${instagramGraphBase()}/${instagramAccountId}/messages`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        recipient: { id: userId },
+        message: {
+          text,
+          quick_replies: choices.slice(0, 13).map((c) => ({
+            content_type: "text",
+            title: c.title.slice(0, 20),
+            payload: c.payload,
+          })),
+        },
+      }),
+    }
+  );
+
+  return handleResponse(response);
+}
+
 export async function sendCommentReply(
   accessToken: string,
   commentId: string,
