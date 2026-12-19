@@ -37,6 +37,17 @@ import { DEFAULT_FOLLOW_PROMPT } from "./walk";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const OPEN_STATUSES = ["ACTIVE", "WAITING", "PAUSED"] as const;
 
+/** A run only counts as open while its last sign of life is within the 24 h window. */
+function freshWhere() {
+  const cutoff = new Date(Date.now() - DAY_MS);
+  return {
+    OR: [
+      { lastInboundAt: { gte: cutoff } },
+      { lastInboundAt: null, createdAt: { gte: cutoff } },
+    ],
+  };
+}
+
 function isUniqueViolation(err: unknown): boolean {
   return (err as { code?: unknown } | null)?.code === "P2002";
 }
@@ -426,6 +437,7 @@ export async function hasOpenFlowRun(automationId: string, igUserId: string): Pr
       automationId,
       igUserId,
       status: { in: [...OPEN_STATUSES] },
+      ...freshWhere(),
       // A run that never sent anything is a failed first attempt being retried.
       messages: { some: { direction: "OUT" } },
     },
@@ -565,6 +577,8 @@ export async function recordFirstSend(
     igUserId: string;
     commenterName: string | null;
     mid: string | undefined;
+    /** Set only when the person wrote to us (DM trigger); a comment leaves it null. */
+    inboundAt?: Date;
   }
 ): Promise<void> {
   const { automation, igUserId } = input;
@@ -590,8 +604,8 @@ export async function recordFirstSend(
       status: first.after.status,
       waitingFor: first.after.status === "WAITING" ? "tap" : null,
       waitingNodeId: first.after.status === "WAITING" ? first.after.nodeId : null,
-      // The comment opens the conversation; later sends are measured from the person's last move.
-      lastInboundAt: new Date(),
+      // Null until a real tap or reply, unless the person wrote to us first.
+      ...(input.inboundAt ? { lastInboundAt: input.inboundAt } : {}),
       stepCount: 0,
     },
   });
@@ -642,6 +656,7 @@ export async function noteInbound(
       instagramAccountId: instagramAccountRowId,
       igUserId,
       status: { in: [...OPEN_STATUSES] },
+      ...freshWhere(),
     },
     data: { lastInboundAt: at },
   });
@@ -683,17 +698,20 @@ async function enqueueStep(
   stepCount: number,
   ev: EngineEvent,
   kind: string,
-  extra: string,
-  claimedId?: string
+  extra: string
 ): Promise<void> {
+  await getDMQueue().add(
+    FLOW_STEP_JOB_NAME,
+    { runId, event: serializeEvent(ev) } satisfies FlowStepJob,
+    { jobId: flowStepJobId(runId, stepCount, kind, extra) }
+  );
+}
+
+/** Runs the enqueues; if any throws, the dedupe row goes so the retry starts clean. */
+async function enqueueOrUnclaim(claimedId: string | undefined, fn: () => Promise<void>): Promise<void> {
   try {
-    await getDMQueue().add(
-      FLOW_STEP_JOB_NAME,
-      { runId, event: serializeEvent(ev) } satisfies FlowStepJob,
-      { jobId: flowStepJobId(runId, stepCount, kind, extra) }
-    );
+    await fn();
   } catch (err) {
-    // Undo the dedupe row so BullMQ's retry of the inbound job can try again.
     if (claimedId) await prisma.flowMessage.delete({ where: { id: claimedId } }).catch(() => {});
     throw err;
   }
@@ -722,6 +740,7 @@ export async function routeInboundToRun(event: {
       igUserId: event.senderId,
       status: "WAITING",
       waitingFor: { in: ["reply", "tap"] },
+      ...freshWhere(),
     },
     orderBy: { createdAt: "desc" },
     include: { automation: { select: { keywords: true, wholeWordMatch: true, matchAnyWord: true } } },
@@ -735,26 +754,26 @@ export async function routeInboundToRun(event: {
   const qr = event.quickReplyPayload ? parseFlowPayload(event.quickReplyPayload) : null;
   if (qr && qr.runId === run.id && qr.nodeId === run.currentNodeId) quickReplyIndex = qr.index;
 
-  await enqueueStep(
-    run.id,
-    run.stepCount,
-    {
-      kind: "reply",
-      text: event.text,
-      ...(quickReplyIndex !== undefined ? { quickReplyIndex } : {}),
-      nodeId: run.currentNodeId,
-      at,
-    },
-    "reply",
-    event.messageId,
-    claimed.id
-  );
-
-  // Asking for the campaign's keyword again means "send me the resource".
   const a = run.automation;
-  if (!a.matchAnyWord && matchKeywords(event.text, a.keywords, a.wholeWordMatch).matched) {
-    await enqueueStep(run.id, run.stepCount, { kind: "resourceRequest", at }, "resourceRequest", event.messageId);
-  }
+  await enqueueOrUnclaim(claimed.id, async () => {
+    await enqueueStep(
+      run.id,
+      run.stepCount,
+      {
+        kind: "reply",
+        text: event.text,
+        ...(quickReplyIndex !== undefined ? { quickReplyIndex } : {}),
+        nodeId: run.currentNodeId,
+        at,
+      },
+      "reply",
+      event.messageId
+    );
+    // Asking for the campaign's keyword again means "send me the resource".
+    if (!a.matchAnyWord && matchKeywords(event.text, a.keywords, a.wholeWordMatch).matched) {
+      await enqueueStep(run.id, run.stepCount, { kind: "resourceRequest", at }, "resourceRequest", event.messageId);
+    }
+  });
   return true;
 }
 
@@ -784,13 +803,51 @@ export async function routeFlowTap(event: {
     if (!claimed) return true;
     claimedId = claimed.id;
   }
-  await enqueueStep(
-    run.id,
-    run.stepCount,
-    { kind: "tap", choiceIndex: parsed.index, nodeId: parsed.nodeId, at },
-    "tap",
-    `${parsed.nodeId}:${parsed.index}`,
-    claimedId
+  await enqueueOrUnclaim(claimedId, () =>
+    enqueueStep(
+      run.id,
+      run.stepCount,
+      { kind: "tap", choiceIndex: parsed.index, nodeId: parsed.nodeId, at },
+      "tap",
+      `${parsed.nodeId}:${parsed.index}`
+    )
   );
   return true;
+}
+
+/**
+ * A DM that fires a graph campaign's keyword: the person wrote to us, so the
+ * first block goes out as a direct message through the runtime.
+ */
+export async function startRunFromMessage(input: {
+  automation: {
+    id: string;
+    workspaceId: string;
+    instagramAccountId: string;
+    instagramAccount: { instagramId: string; accessToken: string | null };
+  };
+  flow: LoadedFlow;
+  igUserId: string;
+  commenterName: string | null;
+  at: Date;
+}): Promise<void> {
+  const { automation, flow, igUserId, commenterName, at } = input;
+  if (!automation.instagramAccount.accessToken) throw new Error("No Instagram access token available");
+  const token = decryptToken(automation.instagramAccount.accessToken);
+  const igId = automation.instagramAccount.instagramId;
+  const follows = firstBlockNeedsFollowCheck(flow.graph)
+    ? await getUserFollowStatus(token, igUserId)
+    : null;
+  const first = await startRunFromComment({ automation, flow, igUserId, commenterName, follows });
+  if ("error" in first) throw new Error(first.error);
+  const res = first.buttons.length
+    ? await sendDirectMessageWithButtons(token, igId, igUserId, first.text, first.buttons)
+    : await sendDirectMessage(token, igId, igUserId, first.text);
+  await recordFirstSend(first, {
+    automation,
+    igUserId,
+    commenterName,
+    mid: res?.message_id,
+    inboundAt: at,
+  });
 }

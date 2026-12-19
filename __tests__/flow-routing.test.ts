@@ -6,6 +6,7 @@ const {
   mockSendPrivateReply,
   mockSendPrivateReplyWithButtons,
   mockSendCommentReply,
+  mockSendDirectMessage,
 } = vi.hoisted(() => ({
   mockPrisma: {
     automation: { findMany: vi.fn(), findFirst: vi.fn() },
@@ -32,6 +33,7 @@ const {
   mockSendPrivateReply: vi.fn(),
   mockSendPrivateReplyWithButtons: vi.fn(),
   mockSendCommentReply: vi.fn(),
+  mockSendDirectMessage: vi.fn(),
 }));
 
 vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
@@ -51,7 +53,7 @@ vi.mock("@/lib/meta/client", () => {
     sendPrivateReplyWithButtons: mockSendPrivateReplyWithButtons,
     sendPrivateReplyWithButton: vi.fn(),
     sendPrivateReplyWithLinkButton: vi.fn(),
-    sendDirectMessage: vi.fn(),
+    sendDirectMessage: mockSendDirectMessage,
     sendDirectMessageWithButton: vi.fn(),
     sendDirectMessageWithButtons: vi.fn(),
     sendDirectMessageWithLinkButton: vi.fn(),
@@ -240,6 +242,8 @@ beforeEach(() => {
   mockSendPrivateReply.mockResolvedValue({ recipient_id: "u_1", message_id: "mid_first" });
   mockSendPrivateReplyWithButtons.mockResolvedValue({ recipient_id: "u_1", message_id: "mid_first" });
   mockSendCommentReply.mockResolvedValue({});
+  mockSendDirectMessage.mockResolvedValue({ recipient_id: "u_1", message_id: "mid_dm" });
+  mockPrisma.dmLog.upsert.mockResolvedValue({});
 });
 
 describe("Flow routing", () => {
@@ -325,5 +329,33 @@ describe("Flow routing", () => {
     expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
     expect(mockSendPrivateReplyWithButtons).not.toHaveBeenCalled();
     expect(mockPrisma.flowRun.create).not.toHaveBeenCalled();
+  });
+
+  it("a database error while routing still lets the keyword reply go out", async () => {
+    mockPrisma.instagramAccount.findUnique.mockRejectedValueOnce(new Error("db down"));
+    mockPrisma.automation.findMany.mockResolvedValue([baseAutomation]);
+    await processor()(messageJob("mid_d", "GUIDE"));
+
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
+    expect(mockQueueAdd).not.toHaveBeenCalledWith("flow-step", expect.anything(), expect.anything());
+  });
+
+  it("a waiting run older than 24 h no longer captures DMs", async () => {
+    const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    const run = { ...waitingRun, lastInboundAt: old, createdAt: old };
+    type Clause = { lastInboundAt?: { gte: Date } | null; createdAt?: { gte: Date } };
+    mockPrisma.flowRun.findFirst.mockImplementation(async (args: { where: { OR?: Clause[] } }) => {
+      const fresh = (args.where.OR ?? [{ lastInboundAt: { gte: new Date(0) } }]).some((c) =>
+        c.lastInboundAt === null
+          ? run.lastInboundAt === null && run.createdAt >= c.createdAt!.gte
+          : run.lastInboundAt >= c.lastInboundAt!.gte
+      );
+      return fresh ? run : null;
+    });
+    mockPrisma.automation.findMany.mockResolvedValue([]);
+    await processor()(messageJob("mid_e", "yes"));
+
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(mockPrisma.automation.findMany).toHaveBeenCalledTimes(1);
   });
 });

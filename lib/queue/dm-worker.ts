@@ -83,6 +83,7 @@ import {
   routeFlowTap,
   routeInboundToRun,
   startRunFromComment,
+  startRunFromMessage,
   type FirstSend,
 } from "@/lib/flows/runtime";
 
@@ -877,7 +878,11 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
 
   // Buttons of a graph conversation go straight to their run.
   if (payload.startsWith("flow:")) {
-    await routeFlowTap({ instagramAccountId, userId, payload, mid: job.data.mid });
+    try {
+      await routeFlowTap({ instagramAccountId, userId, payload, mid: job.data.mid });
+    } catch (err) {
+      console.error("[Flows] Could not route the tap:", formatError(err));
+    }
     return;
   }
   // Any other tap still counts as the person being active (24 h window).
@@ -1185,16 +1190,21 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
 
   // Someone with a conversation waiting for their answer: the message belongs
   // to it and never fires another campaign's keyword.
-  if (
-    await routeInboundToRun({
-      instagramAccountId,
-      senderId,
-      messageId,
-      text: messageText,
-      quickReplyPayload: job.data.quickReplyPayload,
-    })
-  ) {
-    return;
+  // A failure here must never cost the person their keyword reply.
+  try {
+    if (
+      await routeInboundToRun({
+        instagramAccountId,
+        senderId,
+        messageId,
+        text: messageText,
+        quickReplyPayload: job.data.quickReplyPayload,
+      })
+    ) {
+      return;
+    }
+  } catch (err) {
+    console.error("[Flows] Could not route the DM, using the keyword path:", formatError(err));
   }
 
   const automations = await prisma.automation.findMany({
@@ -1324,6 +1334,62 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
     // the user has already claimed to follow; here it would hand the link to
     // anyone whose status the API happens not to resolve.
     const flow = await loadActiveFlow(automation);
+
+    // Campaigns with their own graph: the first block goes out as a DM through
+    // the engine's runtime; someone with a conversation already open is not restarted.
+    if (automation.activeFlowVersionId) {
+      if (await hasOpenFlowRun(automation.id, senderId)) continue;
+      const graphUsage = await reserveWorkspaceDMSend(automation.workspaceId);
+      if (!graphUsage.allowed) {
+        await prisma.dmLog.upsert({
+          where: { automationId_commentId: { automationId: automation.id, commentId: dedupeId } },
+          create: {
+            ...logBase,
+            status: "SKIPPED_PLAN_LIMIT",
+            errorMessage: `Monthly DM limit reached (${graphUsage.limit})`,
+          },
+          update: {
+            status: "SKIPPED_PLAN_LIMIT",
+            errorMessage: `Monthly DM limit reached (${graphUsage.limit})`,
+          },
+        });
+        continue;
+      }
+      try {
+        await startRunFromMessage({
+          automation,
+          flow,
+          igUserId: senderId,
+          commenterName,
+          at: new Date(),
+        });
+        await prisma.dmLog.upsert({
+          where: { automationId_commentId: { automationId: automation.id, commentId: dedupeId } },
+          create: { ...logBase, commenterName, status: "SENT", dmSentAt: new Date() },
+          update: { status: "SENT", dmSentAt: new Date(), errorMessage: null },
+        });
+      } catch (error) {
+        await releaseWorkspaceDMReservation(automation.workspaceId, graphUsage.periodStart);
+        await prisma.dmLog.upsert({
+          where: { automationId_commentId: { automationId: automation.id, commentId: dedupeId } },
+          create: {
+            ...logBase,
+            commenterName,
+            status: "FAILED",
+            attempts: job.attemptsMade + 1,
+            errorMessage: formatError(error),
+          },
+          update: {
+            status: "FAILED",
+            attempts: job.attemptsMade + 1,
+            errorMessage: formatError(error),
+          },
+        });
+        throw error;
+      }
+      continue;
+    }
+
     let follows: boolean | null = null;
     if (needsFollowCheck(flow.graph, "message")) {
       follows = await getUserFollowStatus(accessToken, senderId);

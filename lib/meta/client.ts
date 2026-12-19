@@ -412,11 +412,24 @@ export type TemplateButton =
   | { type: "postback"; title: string; payload: string }
   | { type: "web_url"; title: string; url: string };
 
+/** Meta's 20-character title cap, counted in code points (not UTF-16 units). */
+function cutTitle(title: string): string {
+  return Array.from(title).slice(0, 20).join("");
+}
+
 function toTemplateButtons(buttons: TemplateButton[]) {
+  if (buttons.length > 3) {
+    console.warn(
+      `[Meta] Button template allows 3 buttons; dropping ${buttons.length - 3}: ${buttons
+        .slice(3)
+        .map((b) => b.title)
+        .join(", ")}`
+    );
+  }
   return buttons.slice(0, 3).map((b) =>
     b.type === "postback"
-      ? { type: "postback", title: b.title.slice(0, 20), payload: b.payload }
-      : { type: "web_url", title: b.title.slice(0, 20), url: b.url }
+      ? { type: "postback", title: cutTitle(b.title), payload: b.payload }
+      : { type: "web_url", title: cutTitle(b.title), url: b.url }
   );
 }
 
@@ -506,7 +519,7 @@ export async function sendDirectMessageWithQuickReplies(
           text,
           quick_replies: choices.slice(0, 13).map((c) => ({
             content_type: "text",
-            title: c.title.slice(0, 20),
+            title: cutTitle(c.title),
             payload: c.payload,
           })),
         },
