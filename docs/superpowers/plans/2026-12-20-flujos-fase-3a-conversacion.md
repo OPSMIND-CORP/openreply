@@ -212,3 +212,17 @@
 ### Task 9: Despliegue
 
 - [ ] Pedir permiso a Manuel; desplegar con migración como en la fase 1; crear una campaña de prueba con la plantilla «Qualify, then call or resource» en un reel de prueba y recorrerla desde otra cuenta de Instagram (pedir a Manuel que comente y conteste); comprobar ficha, aviso, pausa al escribir a mano y recurso de rescate (con `timeoutMinutes` corto).
+
+---
+
+## Ajustes tras la revisión de las tareas 1–3 (mandan sobre lo anterior)
+
+- **Motor:** `send(msg, nodeId, attempt)` con `attempt = stepCount`; `tap` lleva `nodeId` y se ignora si no coincide; los temporizadores llevan `token = stepCount` y se ignoran si la ejecución avanzó; `RunState.waitUntil`; evento `resume` (desde `PAUSED`: tras `notify` sigue por su `next` opcional o termina; si no, vuelve a esperar y rearma o dispara el temporizador); `OutboundMessage` `legacyLinks` para el bloque `links` de la fase 1; efecto `markNeedsManuel(reason)` cuando llega texto libre a un bloque que espera un toque; `resourceRequest` también en `FAILED`/`ABANDONED`.
+- **Runtime (Task 4):**
+  - Concurrencia: cada avance guarda el estado con compare-and-set (`UPDATE … WHERE id = ? AND stepCount = <el leído>`); si no actualiza ninguna fila, vuelve a leer y reintenta el evento una vez, o lo descarta si ya no aplica.
+  - Deduplicado de entradas: el `FlowMessage` IN se guarda con `nodeId = "in:" + mid` y `attempt = 0`, así la clave única impide procesar dos veces el mismo `mid`.
+  - Envíos: `fx.send` lanza (BullMQ reintenta) en errores transitorios de Meta (`RateLimitError`, red, 5xx) y devuelve `"failed"` solo en los permanentes; antes de llamar a Meta inserta el `FlowMessage` OUT con `(runId, nodeId, attempt)` y, si ya existía con `mid`, no reenvía.
+  - `legacyLinks` se resuelve con los `TrackedLink` de la campaña exactamente como `sendRevealDirectMessage` (botones y texto de respaldo).
+  - `markNeedsManuel` pone `Lead.needsManuel = true`.
+- **Rescate (Task 5):** también entrega el recurso prometido a ejecuciones `FAILED` o `ABANDONED` que no lo recibieron, siempre dentro de la ventana; nunca a `PAUSED` ni `DONE`.
+- **Reanudar (Task 6):** `POST /api/leads/resume` encola el evento `resume`.
