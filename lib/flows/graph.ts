@@ -83,7 +83,7 @@ type NodeBody =
       };
       out: { next: NodeId };
     }
-  | { type: "notify"; data: { note: string }; out: Record<string, never> }
+  | { type: "notify"; data: { note: string }; out: { next?: NodeId } }
   | {
       type: "setResult";
       data: { result: "viable" | "no_viable" };
@@ -203,7 +203,7 @@ const nodeSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("notify"),
     data: z.object({ note: z.string() }),
-    out: z.object({}),
+    out: z.object({ next: z.string().optional() }),
   }),
   z.object({
     type: z.literal("setResult"),

@@ -32,6 +32,7 @@ function fakeFx(opts: { sendResult?: "sent" | "windowClosed" | "failed" } = {}) 
     async notifyManuel(n) {
       notes.push(n);
     },
+    async markNeedsManuel() {},
     async followsAccount() {
       return true;
     },
@@ -48,6 +49,7 @@ function run(over: Partial<RunState> = {}): RunState {
     waitingFor: null,
     lastInboundAt: NOW,
     resourceSentAt: null,
+    waitUntil: null,
     vars: {},
     stepCount: 0,
     result: null,
@@ -87,7 +89,10 @@ describe("flow engine", () => {
     const waiting = await advance(qGraph(), run(), { kind: "start" }, f.fx);
     expect(waiting.status).toBe("WAITING");
     expect(waiting.waitingFor).toBe("reply");
-    expect(f.scheduled[0]).toEqual({ ev: { kind: "timer", nodeId: "q" }, ms: 30 * 60_000 });
+    expect(f.scheduled[0]).toEqual({
+      ev: { kind: "timer", nodeId: "q", token: 1 },
+      ms: 30 * 60_000,
+    });
     const out = await advance(qGraph(), waiting, { kind: "reply", text: " obra NUEVA ", at: NOW }, f.fx);
     expect(out.status).toBe("DONE");
     expect(out.vars.sector).toBe("obra NUEVA");
@@ -98,9 +103,9 @@ describe("flow engine", () => {
   it("question without reply exits by noReply (and a stale timer is ignored)", async () => {
     const f = fakeFx();
     const waiting = await advance(qGraph(), run(), { kind: "start" }, f.fx);
-    const stale = await advance(qGraph(), waiting, { kind: "timer", nodeId: "other" }, f.fx);
+    const stale = await advance(qGraph(), waiting, { kind: "timer", nodeId: "other", token: waiting.stepCount }, f.fx);
     expect(stale.status).toBe("WAITING");
-    const out = await advance(qGraph(), waiting, { kind: "timer", nodeId: "q" }, f.fx);
+    const out = await advance(qGraph(), waiting, { kind: "timer", nodeId: "q", token: waiting.stepCount }, f.fx);
     expect(f.sent.at(-1)?.nodeId).toBe("d");
     expect(out.status).toBe("DONE");
   });
@@ -138,7 +143,7 @@ describe("flow engine", () => {
     for (const ev of [
       { kind: "resourceRequest", at: NOW },
       { kind: "reply", text: "hi", at: NOW },
-      { kind: "timer", nodeId: "q" },
+      { kind: "timer", nodeId: "q", token: 0 },
     ] as EngineEvent[]) {
       const out = await advance(qGraph(), s, ev, f.fx);
       expect(out.status).toBe("PAUSED");
@@ -190,7 +195,7 @@ describe("flow engine", () => {
     const old = new Date(NOW.getTime() - 25 * 3600_000);
     const s = run({ nodeId: "w", status: "WAITING", waitingFor: "timer", lastInboundAt: old });
     const g2 = fakeFx();
-    const out = await advance(g, s, { kind: "timer", nodeId: "w" }, g2.fx);
+    const out = await advance(g, s, { kind: "timer", nodeId: "w", token: 0 }, g2.fx);
     expect(g2.sent[0].nodeId).toBe("res");
     expect(out.status).toBe("DONE");
   });
@@ -227,5 +232,81 @@ describe("flow engine", () => {
     expect(out.result).toBe("viable");
     expect(out.resourceSentAt).toEqual(NOW);
     expect(out.status).toBe("DONE");
+  });
+
+  it("a stale tap on an old button is ignored", async () => {
+    const f = fakeFx();
+    const g: FlowGraph = {
+      schema: 1,
+      start: "m",
+      nodes: {
+        m: {
+          type: "message",
+          data: { text: "Hi", links: [], choices: [{ label: "Yes" }] },
+          out: { choice0: "q" },
+        },
+        q: question,
+        a: end,
+        b: end,
+        c: end,
+        d: end,
+        end,
+      },
+    };
+    const w = await advance(g, run({ nodeId: "m" }), { kind: "start" }, f.fx);
+    const moved = await advance(g, w, { kind: "tap", choiceIndex: 0, nodeId: "m", at: NOW }, f.fx);
+    expect(moved.nodeId).toBe("q");
+    const sentBefore = f.sent.length;
+    const again = await advance(g, moved, { kind: "tap", choiceIndex: 0, nodeId: "m", at: NOW }, f.fx);
+    expect(again.nodeId).toBe("q");
+    expect(again.stepCount).toBe(moved.stepCount);
+    expect(f.sent).toHaveLength(sentBefore);
+  });
+
+  it("a stale timer is ignored after the run moved on", async () => {
+    const f = fakeFx();
+    const w = await advance(qGraph(), run(), { kind: "start" }, f.fx);
+    const token = w.stepCount;
+    const moved = await advance(qGraph(), w, { kind: "reply", text: "Reformas", at: NOW }, f.fx);
+    expect(moved.status).toBe("DONE");
+    const w2 = { ...w, stepCount: token + 3 };
+    const out = await advance(qGraph(), w2, { kind: "timer", nodeId: "q", token }, f.fx);
+    expect(out).toEqual(w2);
+  });
+
+  it("resume after notify continues to the next block", async () => {
+    const f = fakeFx();
+    const g: FlowGraph = {
+      schema: 1,
+      start: "n",
+      nodes: {
+        n: { type: "notify", data: { note: "x" }, out: { next: "res" } },
+        res: resourceNode,
+        end,
+      },
+    };
+    const paused = await advance(g, run({ nodeId: "n" }), { kind: "start" }, f.fx);
+    expect(paused.status).toBe("PAUSED");
+    const out = await advance(g, paused, { kind: "resume" }, f.fx);
+    expect(f.sent.map((s) => s.nodeId)).toEqual(["res"]);
+    expect(out.status).toBe("DONE");
+  });
+
+  it("resume re-arms the question timer", async () => {
+    const f = fakeFx();
+    const w = await advance(qGraph(), run(), { kind: "start" }, f.fx);
+    f.scheduled.length = 0;
+    const paused: RunState = { ...w, status: "PAUSED" };
+    const out = await advance(qGraph(), paused, { kind: "resume" }, f.fx);
+    expect(out.status).toBe("WAITING");
+    expect(out.waitingFor).toBe("reply");
+    expect(f.scheduled).toEqual([
+      { ev: { kind: "timer", nodeId: "q", token: w.stepCount }, ms: 30 * 60_000 },
+    ]);
+    // past its deadline: behaves as the timer firing now
+    const late: RunState = { ...paused, waitUntil: new Date(NOW.getTime() - 1000) };
+    const out2 = await advance(qGraph(), late, { kind: "resume" }, f.fx);
+    expect(f.sent.at(-1)?.nodeId).toBe("d");
+    expect(out2.status).toBe("DONE");
   });
 });

@@ -20,7 +20,8 @@ const FIRST_BLOCKS: ReadonlySet<FlowNode["type"]> = new Set([
 
 /** Blocks after which the conversation stops until the person (or a timer) moves it. */
 function waits(node: FlowNode): boolean {
-  if (node.type === "question" || node.type === "wait") return true;
+  if (node.type === "wait") return node.data.minutes > 0;
+  if (node.type === "question" || node.type === "opening" || node.type === "followGate") return true;
   return node.type === "message" && node.data.choices.length > 0;
 }
 
@@ -126,8 +127,18 @@ export function validateForPublish(g: FlowGraph): PublishResult {
       if (!out[port]) add(id, `Connect the "${port}" output`);
     }
 
+    if (node.type === "wait") {
+      const m = node.data.minutes;
+      if (!(m >= 1 && m <= MAX_TIMEOUT_MINUTES)) {
+        add(id, "The wait must be between 1 and 1380 minutes (23 h)");
+      }
+    }
+
     if (node.type === "question") {
       const { field, choices, timeoutMinutes } = node.data;
+      if (choices.length > 0 && !out.other && !out.answer) {
+        add(id, 'Connect the "other" output so free-text replies have somewhere to go');
+      }
       if (!(timeoutMinutes >= 1 && timeoutMinutes <= MAX_TIMEOUT_MINUTES)) {
         add(id, "The reply timeout must be between 1 and 1380 minutes (23 h)");
       }
@@ -155,6 +166,26 @@ export function validateForPublish(g: FlowGraph): PublishResult {
       }
     }
 
+    if (
+      (node.type === "message" ||
+        node.type === "question" ||
+        node.type === "resource" ||
+        node.type === "booking") &&
+      !node.data.text.trim()
+    ) {
+      add(id, "The text can't be empty");
+    }
+    const linkList =
+      node.type === "message"
+        ? node.data.links
+        : node.type === "resource" || node.type === "booking"
+          ? [node.data]
+          : [];
+    for (const l of linkList) {
+      if (!l.label.trim() || !l.url.trim()) add(id, "Every link needs a label and a URL");
+      else if (!l.url.startsWith("https://")) add(id, "Links must start with https://");
+    }
+
     if (texts(node).some((t) => t.length > MAX_TEXT)) {
       add(id, `The text can be at most ${MAX_TEXT} characters`);
     }
@@ -164,6 +195,21 @@ export function validateForPublish(g: FlowGraph): PublishResult {
     if (g.nodes[g.promisedResourceNodeId]?.type !== "resource") {
       add(g.promisedResourceNodeId, "The promised resource must point to a Resource block");
     }
+  }
+
+  const reachable = new Set<NodeId>();
+  const queue: NodeId[] = [g.start];
+  while (queue.length) {
+    const id = queue.pop()!;
+    if (reachable.has(id) || !g.nodes[id]) continue;
+    reachable.add(id);
+    queue.push(...Object.values(g.nodes[id].out as Record<string, string>));
+  }
+  for (const id of Object.keys(g.nodes)) {
+    if (!reachable.has(id)) add(id, "This block can't be reached from the trigger");
+  }
+  if (g.promisedResourceNodeId && !reachable.has(g.promisedResourceNodeId)) {
+    add(g.promisedResourceNodeId, "The promised resource can't be reached from the trigger");
   }
 
   const cycleAt = findWaitlessCycle(g);

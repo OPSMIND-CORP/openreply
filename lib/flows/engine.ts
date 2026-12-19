@@ -6,6 +6,8 @@ export type RunState = {
   nodeId: string;
   status: "ACTIVE" | "WAITING" | "PAUSED" | "DONE" | "FAILED" | "ABANDONED";
   waitingFor: "reply" | "tap" | "timer" | null;
+  /** When the pending timer (question timeout or wait) fires; null if none. */
+  waitUntil: Date | null;
   lastInboundAt: Date | null;
   resourceSentAt: Date | null;
   vars: Record<string, string>;
@@ -15,10 +17,12 @@ export type RunState = {
 
 export type EngineEvent =
   | { kind: "start" } // after the private reply, from the node after the first message
-  | { kind: "reply"; text: string; quickReplyIndex?: number; at: Date }
-  | { kind: "tap"; choiceIndex: number; at: Date }
-  | { kind: "timer"; nodeId: string }
-  | { kind: "resourceRequest"; at: Date };
+  | { kind: "reply"; text: string; quickReplyIndex?: number; nodeId?: string; at: Date }
+  | { kind: "tap"; choiceIndex: number; nodeId: string; at: Date }
+  /** token = stepCount when the wait was entered; any progress makes it stale. */
+  | { kind: "timer"; nodeId: string; token: number }
+  | { kind: "resourceRequest"; at: Date }
+  | { kind: "resume" };
 
 export type OutboundMessage =
   | { kind: "text"; text: string }
@@ -28,13 +32,24 @@ export type OutboundMessage =
       links: { label: string; url: string }[];
       choices: { label: string; payload: string }[];
     }
-  | { kind: "quick"; text: string; choices: { label: string; payload: string }[] };
+  | { kind: "quick"; text: string; choices: { label: string; payload: string }[] }
+  /** Phase-1 "links" block: the runtime resolves the campaign's tracked links. */
+  | { kind: "legacyLinks"; text: string; linkButtonLabel: string | null };
 
 export type EngineEffects = {
-  send(msg: OutboundMessage, nodeId: string): Promise<"sent" | "windowClosed" | "failed">;
+  /**
+   * `attempt` = run.stepCount for that node, so a retried step never sends twice.
+   * "failed" means a PERMANENT failure; the runtime throws on transient errors.
+   */
+  send(
+    msg: OutboundMessage,
+    nodeId: string,
+    attempt: number
+  ): Promise<"sent" | "windowClosed" | "failed">;
   schedule(event: EngineEvent, delayMs: number): Promise<void>;
   setLeadFields(fields: Record<string, string>): Promise<void>;
   notifyManuel(note: string): Promise<void>;
+  markNeedsManuel(reason: string): Promise<void>;
   followsAccount(): Promise<boolean | null>;
   now(): Date;
 };
@@ -76,13 +91,16 @@ export async function advance(
   fx: EngineEffects
 ): Promise<RunState> {
   const s: RunState = { ...run, vars: { ...run.vars } };
-  if (TERMINAL.has(s.status) || s.status === "PAUSED") return s;
+  if (ev.kind === "resume") return resume(g, s, fx);
+  if (s.status === "PAUSED" || s.status === "DONE") return s;
+  // The rescue may still deliver the promised resource to FAILED/ABANDONED runs.
+  if (TERMINAL.has(s.status) && ev.kind !== "resourceRequest") return s;
 
   if (ev.kind === "resourceRequest") {
     const id = g.promisedResourceNodeId;
     const node = id ? g.nodes[id] : undefined;
     if (id && node && node.type === "resource" && !s.resourceSentAt) {
-      const res = await fx.send(resourceMessage(node), id);
+      const res = await fx.send(resourceMessage(node), id, s.stepCount);
       if (res === "sent") s.resourceSentAt = fx.now();
     }
     return s;
@@ -99,20 +117,22 @@ export async function advance(
     if (!node) return fail(s);
 
     if (ev.kind === "timer") {
-      if (ev.nodeId !== s.nodeId) return s;
+      if (ev.nodeId !== s.nodeId || ev.token !== s.stepCount) return s;
       if (node.type === "question" && s.waitingFor === "reply") {
         s.waitingFor = null;
+        s.waitUntil = null;
         target = port(node, "noReply");
         if (!target) return finish(s, "ABANDONED");
       } else if (node.type === "wait" && s.waitingFor === "timer") {
         s.waitingFor = null;
+        s.waitUntil = null;
         const closed =
           !s.lastInboundAt || fx.now().getTime() - s.lastInboundAt.getTime() > DAY_MS;
         target = (closed && port(node, "windowClosed")) || port(node, "next");
         if (!target) return finish(s, "DONE");
       } else return s;
     } else if (ev.kind === "tap") {
-      if (s.waitingFor !== "tap") return s;
+      if (s.waitingFor !== "tap" || ev.nodeId !== s.nodeId) return s;
       s.lastInboundAt = ev.at;
       if (node.type === "message") {
         if (!node.data.choices[ev.choiceIndex]) return s;
@@ -121,7 +141,8 @@ export async function advance(
         target = port(node, "next");
       } else if (node.type === "followGate") {
         if ((await fx.followsAccount()) === false) {
-          const sent = await fx.send(followPrompt(s, s.nodeId, node), s.nodeId);
+          s.stepCount++; // a new attempt, so the re-prompt isn't deduplicated
+          const sent = await fx.send(followPrompt(s, s.nodeId, node), s.nodeId, s.stepCount);
           if (sent !== "sent") return sendFailed(s, sent);
           return s; // still waiting for a tap
         }
@@ -132,6 +153,7 @@ export async function advance(
     } else {
       // reply
       if (s.waitingFor !== "reply" && s.waitingFor !== "tap") return s;
+      if (ev.nodeId !== undefined && ev.nodeId !== s.nodeId) return s;
       if (node.type === "question" && s.waitingFor === "reply") {
         s.lastInboundAt = ev.at;
         const choices = node.data.choices;
@@ -150,14 +172,21 @@ export async function advance(
         s.vars[node.data.field] = text;
         await fx.setLeadFields({ [node.data.field]: text });
         s.waitingFor = null;
+        s.waitUntil = null;
         if (!target) return finish(s, "DONE");
-      } else if (node.type === "message" && s.waitingFor === "tap") {
-        const idx = matchChoice(node.data.choices, ev.text);
-        if (idx < 0) return s;
+      } else if (s.waitingFor === "tap") {
         s.lastInboundAt = ev.at;
-        s.waitingFor = null;
-        target = port(node, `choice${idx}`);
-        if (!target) return finish(s, "DONE");
+        const idx =
+          node.type === "message" ? matchChoice(node.data.choices, ev.text) : -1;
+        if (node.type === "message" && idx >= 0) {
+          s.waitingFor = null;
+          target = port(node, `choice${idx}`);
+          if (!target) return finish(s, "DONE");
+        } else {
+          // Free text where a button tap was expected: keep waiting, flag the lead.
+          await fx.markNeedsManuel(`Free-text reply while waiting for a tap: ${ev.text.slice(0, 200)}`);
+          return s;
+        }
       } else return s;
     }
   }
@@ -218,7 +247,7 @@ async function run_(
 
     let nextId: NodeId | undefined;
     const sendAndCheck = async (m: OutboundMessage): Promise<RunState | null> => {
-      const r = await fx.send(m, id);
+      const r = await fx.send(m, id, s.stepCount);
       return r === "sent" ? null : sendFailed(s, r);
     };
 
@@ -229,10 +258,12 @@ async function run_(
       case "links":
         if (node.type === "setResult") s.result = node.data.result;
         if (node.type === "text" || node.type === "links") {
-          if (node.data.text) {
-            const bad = await sendAndCheck({ kind: "text", text: node.data.text });
-            if (bad) return bad;
-          }
+          const bad = await sendAndCheck(
+            node.type === "links"
+              ? { kind: "legacyLinks", text: node.data.text, linkButtonLabel: node.data.linkButtonLabel }
+              : { kind: "text", text: node.data.text }
+          );
+          if (bad) return bad;
         }
         nextId = port(node, "next");
         break;
@@ -285,7 +316,9 @@ async function run_(
         );
         if (bad) return bad;
         if (node.data.timeoutMinutes > 0) {
-          await fx.schedule({ kind: "timer", nodeId: id }, node.data.timeoutMinutes * 60_000);
+          const ms = node.data.timeoutMinutes * 60_000;
+          await fx.schedule({ kind: "timer", nodeId: id, token: s.stepCount }, ms);
+          s.waitUntil = new Date(fx.now().getTime() + ms);
         }
         return wait(s, id, "reply");
       }
@@ -318,10 +351,12 @@ async function run_(
       }
       case "notify":
         await fx.notifyManuel(node.data.note);
-        return { ...s, status: "PAUSED", waitingFor: null };
+        return { ...s, status: "PAUSED", waitingFor: null, waitUntil: null };
       case "wait":
         if (node.data.minutes > 0) {
-          await fx.schedule({ kind: "timer", nodeId: id }, node.data.minutes * 60_000);
+          const ms = node.data.minutes * 60_000;
+          await fx.schedule({ kind: "timer", nodeId: id, token: s.stepCount }, ms);
+          s.waitUntil = new Date(fx.now().getTime() + ms);
           return wait(s, id, "timer");
         }
         nextId = port(node, "next");
@@ -346,4 +381,33 @@ async function ruleMatches(
   if (v === undefined) return false;
   if (rule.op === "equals") return norm(v) === norm(rule.value ?? "");
   return norm(v).includes(norm(rule.value ?? ""));
+}
+
+/** Resumes a PAUSED run: continues after a notify block, or re-arms the wait it was in. */
+async function resume(g: FlowGraph, s: RunState, fx: EngineEffects): Promise<RunState> {
+  if (s.status !== "PAUSED") return s;
+  const node = g.nodes[s.nodeId];
+  if (!node) return fail(s);
+  if (node.type === "notify") {
+    const target = port(node, "next");
+    if (!target) return finish(s, "DONE");
+    return run_(g, { ...s, status: "ACTIVE" }, target, fx);
+  }
+  const kind =
+    node.type === "question"
+      ? "reply"
+      : node.type === "wait"
+        ? "timer"
+        : node.type === "message" || node.type === "opening" || node.type === "followGate"
+          ? "tap"
+          : null;
+  if (!kind) return fail(s);
+  const waiting: RunState = { ...s, status: "WAITING", waitingFor: s.waitingFor ?? kind };
+  if (!s.waitUntil) return waiting;
+  const remaining = s.waitUntil.getTime() - fx.now().getTime();
+  if (remaining <= 0) {
+    return advance(g, waiting, { kind: "timer", nodeId: s.nodeId, token: s.stepCount }, fx);
+  }
+  await fx.schedule({ kind: "timer", nodeId: s.nodeId, token: s.stepCount }, remaining);
+  return waiting;
 }

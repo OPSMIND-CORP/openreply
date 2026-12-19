@@ -201,4 +201,30 @@ describe("validateForPublish", () => {
     };
     expect(validateForPublish(g)).toEqual({ ok: true });
   });
+
+  it("a wait of 0 minutes is rejected", () => {
+    const g = qualifyGraph();
+    g.nodes.pause = { type: "wait", data: { minutes: 0 }, out: { next: "resource" } };
+    g.nodes.sector = { ...g.nodes.sector, out: { answer: "pause", noReply: "resource" } } as FlowNode;
+    expect(messagesOf(g).join("|")).toMatch(/wait must be between 1 and 1380/);
+  });
+
+  it("a question with choices needs a free-text exit", () => {
+    const g = qualifyGraph();
+    g.nodes.sector = {
+      type: "question",
+      data: { text: "Sector?", field: "sector", choices: [{ label: "A" }], timeoutMinutes: 60 },
+      out: { choice0: "check", noReply: "resource" },
+    };
+    expect(messagesOf(g).join("|")).toMatch(/"other" output/);
+  });
+
+  it("an unreachable block is rejected", () => {
+    const g = qualifyGraph();
+    g.nodes.orphan = { type: "text", data: { text: "x" }, out: { next: "end" } };
+    expect(errorsOf(g)).toContainEqual({
+      nodeId: "orphan",
+      message: "This block can't be reached from the trigger",
+    });
+  });
 });
