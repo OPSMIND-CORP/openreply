@@ -863,6 +863,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         flowVersionId: flow.versionId,
         nodeId: plan.nodeId,
         status: runStatusAfter(plan, flow),
+        entry: true,
       });
     } catch (error) {
       await releaseWorkspaceDMReservation(
@@ -1457,6 +1458,7 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
         flowVersionId: flow.versionId,
         nodeId: plan.nodeId,
         status: runStatusAfter(plan, flow),
+        entry: true,
       });
     } catch (error) {
       await releaseWorkspaceDMReservation(

@@ -112,10 +112,22 @@ export async function recordRunStep(input: {
   flowVersionId: string;
   nodeId: string;
   status: "ACTIVE" | "WAITING" | "DONE";
+  /** Comentario o DM nuevo: cierra lo que quedara abierto y empieza con la versión actual. */
+  entry?: boolean;
 }): Promise<void> {
   if (input.flowVersionId === "unsaved") return;
   try {
-    const open = await prisma.flowRun.findFirst({
+    if (input.entry) {
+      await prisma.flowRun.updateMany({
+        where: {
+          automationId: input.automationId,
+          igUserId: input.igUserId,
+          status: { in: ["ACTIVE", "WAITING"] },
+        },
+        data: { status: "DONE" },
+      });
+    }
+    const open = input.entry ? null : await prisma.flowRun.findFirst({
       where: {
         automationId: input.automationId,
         igUserId: input.igUserId,
