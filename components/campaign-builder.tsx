@@ -28,7 +28,8 @@ import FollowUpPanel from "@/components/flow/panels/followup-panel";
 import { Section } from "@/components/flow/panels/ui";
 import FlowCanvas from "@/components/flow/flow-canvas";
 import { automationToGraph } from "@/lib/flows/convert";
-import type { OptionalBlock } from "@/lib/flows/canvas";
+import type { BlockKind, OptionalBlock } from "@/lib/flows/canvas";
+import { BLOCK_META, CATEGORY_LABEL, IconTile } from "@/components/flow/block-meta";
 import { readCache, writeCache } from "@/lib/client-cache";
 import {
   IMPORT_QUEUE_KEY,
@@ -194,7 +195,7 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
   const handleAdd = useCallback((block: OptionalBlock) => {
     if (block === "opening") {
       setOpeningDmEnabled(true);
-      setOpeningDmMessage((cur) => cur.trim() ? cur : "Want the link? Tap below 👇");
+      setOpeningDmMessage((cur) => cur.trim() ? cur : "Want the link? Tap below");
       setOpeningDmButtonLabel((cur) => cur.trim() ? cur : "Send it");
       setSelectedNodeId("opening");
     } else if (block === "followGate") {
@@ -207,6 +208,22 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
     }
     setSideTab("block");
   }, []);
+
+  const canvasExtras = useMemo(
+    () => ({
+      linkButtons: [linkButtonLabel.trim() || "Open link"],
+      scopeLabel:
+        triggerScope === "any"
+          ? "Any post"
+          : triggerScope === "next"
+            ? "Your next reel"
+            : postId
+              ? "A specific reel"
+              : "No reel chosen yet",
+      dmTrigger: dmTriggerEnabled,
+    }),
+    [linkButtonLabel, triggerScope, postId, dmTriggerEnabled]
+  );
 
   const handleRemove = useCallback((nodeId: string) => {
     if (nodeId === "opening") setOpeningDmEnabled(false);
@@ -705,6 +722,27 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
     }
   })();
 
+  const NODE_KIND: Record<string, BlockKind> = {
+    trigger: "trigger",
+    opening: "opening",
+    follow: "followGate",
+    links: "links",
+    wait: "wait",
+    followup: "text",
+    end: "end",
+  };
+  const selectedKind = NODE_KIND[selectedNodeId ?? "trigger"] ?? "trigger";
+  const selectedTitle =
+    {
+      trigger: "When someone comments",
+      opening: "Opening DM",
+      followGate: "Follow to unlock",
+      links: "Send link",
+      wait: "Wait",
+      text: "Follow-up",
+      end: "End",
+    }[selectedKind];
+
   const viewHref = formView ? pathname : `${pathname}?vista=formulario`;
 
   return (
@@ -827,19 +865,22 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
               onSelect={setSelectedNodeId}
               onAdd={handleAdd}
               onRemove={handleRemove}
+              extras={canvasExtras}
             />
           </div>
           <div className="min-w-0">
-            <div className="mb-4 flex gap-1 border-b border-border">
+            <div role="tablist" className="mb-4 grid grid-cols-2 gap-1 rounded-lg bg-zinc-100 p-1">
               {(["block", "preview"] as const).map((t) => (
                 <button
                   key={t}
                   type="button"
+                  role="tab"
+                  aria-selected={sideTab === t}
                   onClick={() => setSideTab(t)}
-                  className={`-mb-px border-b-2 px-3 py-2 text-sm font-medium ${
+                  className={`rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
                     sideTab === t
-                      ? "border-accent text-foreground"
-                      : "border-transparent text-muted hover:text-foreground"
+                      ? "bg-white text-foreground shadow-sm"
+                      : "text-muted hover:text-foreground"
                   }`}
                 >
                   {t === "block" ? "Block" : "Preview"}
@@ -847,7 +888,22 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
               ))}
             </div>
             {sideTab === "block" ? (
-              <div className="space-y-4">{blockPanel}</div>
+              <div className="space-y-4">
+                {selectedKind && (
+                  <div className="flex items-center gap-2.5 border-b border-border pb-3">
+                    <IconTile kind={selectedKind} />
+                    <div className="min-w-0">
+                      <p className="text-[10px] font-semibold uppercase leading-3 tracking-wider text-muted">
+                        {CATEGORY_LABEL[BLOCK_META[selectedKind].category]}
+                      </p>
+                      <p className="truncate text-sm font-semibold text-foreground">
+                        {selectedTitle}
+                      </p>
+                    </div>
+                  </div>
+                )}
+                {blockPanel}
+              </div>
             ) : (
               <div className="flex min-w-0 justify-center lg:block">{preview}</div>
             )}
