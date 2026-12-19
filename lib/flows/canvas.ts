@@ -8,7 +8,14 @@ export type BlockKind =
   | "links"
   | "wait"
   | "text"
-  | "end";
+  | "end"
+  | "message"
+  | "question"
+  | "condition"
+  | "resource"
+  | "booking"
+  | "notify"
+  | "setResult";
 
 /** Blocks the user can add or remove. followUp = wait (if delay > 0) + text. */
 export type OptionalBlock = "opening" | "followGate" | "followUp";
@@ -36,6 +43,14 @@ const RANK: Record<BlockKind, number> = {
   wait: 4,
   text: 5,
   end: 6,
+  // Free-canvas blocks never appear in phase-1 graphs; they rank like links.
+  message: 3,
+  question: 3,
+  condition: 3,
+  resource: 3,
+  booking: 3,
+  notify: 3,
+  setResult: 3,
 };
 
 const OPTIONAL_RANK: Record<OptionalBlock, number> = {
@@ -75,6 +90,20 @@ function describe(node: FlowNode): { title: string; summary: string } {
       return { title: "Follow-up", summary: clip(node.data.text) };
     case "end":
       return { title: "End", summary: "" };
+    case "message":
+      return { title: "Message", summary: clip(node.data.text) };
+    case "question":
+      return { title: "Question", summary: clip(node.data.text) };
+    case "condition":
+      return { title: "Condition", summary: `${node.data.rules.length} rule(s)` };
+    case "resource":
+      return { title: "Resource", summary: clip(node.data.text) };
+    case "booking":
+      return { title: "Booking", summary: clip(node.data.text) };
+    case "notify":
+      return { title: "Notify me", summary: clip(node.data.note) };
+    case "setResult":
+      return { title: "Set result", summary: node.data.result };
   }
 }
 

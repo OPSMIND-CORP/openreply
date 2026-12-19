@@ -75,6 +75,11 @@ model Workspace {
   usagePeriodStart  DateTime @default(now())
   dmsSentThisPeriod Int      @default(0)
 
+  // Flow notifications: the "notify me" block POSTs here, signed with the secret.
+  notifyWebhookUrl String?
+  notifySecret     String?
+
+  leads             Lead[]
   members           WorkspaceMember[]
   invitations       WorkspaceInvitation[]
   instagramAccounts InstagramAccount[]
@@ -141,6 +146,7 @@ model InstagramAccount {
   dmLogs      DmLog[]
   linkClicks  LinkClick[]
   followerSnapshots FollowerSnapshot[]
+  leads             Lead[]
 
   @@index([workspaceId])
 }
@@ -213,6 +219,11 @@ model Automation {
   linkClicks       LinkClick[]
   flowVersions     FlowVersion[]
   flowRuns         FlowRun[]
+
+  // Flow saved from the canvas that drives this campaign. Null = phase-1
+  // behavior (graph converted lazily from the columns above).
+  activeFlowVersionId String?
+  activeFlowVersion   FlowVersion? @relation("ActiveFlowVersion", fields: [activeFlowVersionId], references: [id], onDelete: SetNull)
 
   @@index([workspaceId])
   @@index([instagramAccountId])
@@ -394,11 +405,13 @@ model FlowVersion {
   automationId    String
   version         Int
   graph           Json
-  sourceUpdatedAt DateTime
+  // Null for versions saved from the canvas (no source columns).
+  sourceUpdatedAt DateTime?
   createdAt       DateTime @default(now())
 
-  automation Automation @relation(fields: [automationId], references: [id], onDelete: Cascade)
+  automation Automation   @relation(fields: [automationId], references: [id], onDelete: Cascade)
   runs       FlowRun[]
+  activeFor  Automation[] @relation("ActiveFlowVersion")
 
   @@unique([automationId, sourceUpdatedAt])
   @@unique([automationId, version])
@@ -409,6 +422,8 @@ enum FlowRunStatus {
   WAITING
   DONE
   FAILED
+  PAUSED
+  ABANDONED
 }
 
 model FlowRun {
@@ -421,12 +436,68 @@ model FlowRun {
   currentNodeId      String
   status             FlowRunStatus @default(ACTIVE)
   lastInboundAt      DateTime?
+  // "reply" | "tap" | "timer" | null
+  waitingFor         String?
+  waitingNodeId      String?
+  waitUntil          DateTime?
+  resourceSentAt     DateTime?
+  pausedReason       String?
+  stepCount          Int           @default(0)
+  // Answers collected in this run
+  vars               Json          @default("{}")
+  // "viable" | "no_viable" | null
+  result             String?
   createdAt          DateTime      @default(now())
   updatedAt          DateTime      @updatedAt
 
   automation  Automation  @relation(fields: [automationId], references: [id], onDelete: Cascade)
   flowVersion FlowVersion @relation(fields: [flowVersionId], references: [id], onDelete: Cascade)
+  messages    FlowMessage[]
 
   @@index([automationId, igUserId])
   @@index([instagramAccountId, igUserId, status])
+}
+
+enum FlowMessageDirection {
+  IN
+  OUT
+}
+
+model FlowMessage {
+  id        String               @id @default(cuid())
+  runId     String
+  direction FlowMessageDirection
+  nodeId    String?
+  attempt   Int                  @default(0)
+  // text | buttons | quick | link | reply | tap
+  kind      String
+  text      String
+  mid       String?
+  createdAt DateTime             @default(now())
+
+  run FlowRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, nodeId, attempt, direction])
+  @@index([mid])
+}
+
+model Lead {
+  id                 String   @id @default(cuid())
+  workspaceId        String
+  instagramAccountId String
+  igUserId           String
+  username           String?
+  fields             Json     @default("{}")
+  // "viable" | "no_viable" | null
+  lastResult         String?
+  needsManuel        Boolean  @default(false)
+  lastRunId          String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  workspace        Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  instagramAccount InstagramAccount @relation(fields: [instagramAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([instagramAccountId, igUserId])
+  @@index([workspaceId])
 }

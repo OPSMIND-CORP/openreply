@@ -18,6 +18,13 @@ const ICONS: Record<BlockKind, string> = {
   wait: "⏱",
   text: "✉️",
   end: "🏁",
+  message: "💬",
+  question: "❓",
+  condition: "🔀",
+  resource: "📎",
+  booking: "📅",
+  notify: "🔔",
+  setResult: "🏷",
 };
 
 export default function BlockNode({ data }: NodeProps<BlockFlowNode>) {
