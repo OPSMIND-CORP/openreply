@@ -44,7 +44,7 @@ type NodeBody =
         links: { label: string; url: string; trackedLinkId?: string }[];
         choices: { label: string }[];
       };
-      out: Record<"next" | `choice${number}`, NodeId>;
+      out: Partial<Record<"next" | `choice${number}`, NodeId>>;
     }
   | {
       type: "question";
@@ -54,7 +54,7 @@ type NodeBody =
         choices: { label: string }[];
         timeoutMinutes: number;
       };
-      out: Record<"answer" | "other" | "noReply" | `choice${number}`, NodeId>;
+      out: Partial<Record<"answer" | "other" | "noReply" | `choice${number}`, NodeId>>;
     }
   | {
       type: "condition";
@@ -65,7 +65,7 @@ type NodeBody =
           value?: string;
         }[];
       };
-      out: Record<`rule${number}` | "else", NodeId>;
+      out: Partial<Record<`rule${number}` | "else", NodeId>>;
     }
   | {
       type: "resource";
