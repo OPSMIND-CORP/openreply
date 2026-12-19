@@ -52,6 +52,20 @@ import {
   renderMessageWithTracking,
   renderMessageWithoutLink,
 } from "@/lib/tracking/message";
+import {
+  entryPlan,
+  followUpPlan,
+  needsFollowCheck,
+  postbackPlan,
+  publicReplyPool,
+} from "@/lib/flows/walk";
+import {
+  findOpenRun,
+  loadActiveFlow,
+  loadFlowVersion,
+  recordRunStep,
+  type LoadedFlow,
+} from "@/lib/flows/store";
 
 const BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 45 * 60 * 1000];
 
@@ -123,6 +137,28 @@ async function deferForPace(
   return true;
 }
 
+/** Run status after a successful send: waiting for a tap or the follow-up, else done. */
+function runStatusAfter(
+  plan: { kind: "opening" | "followPrompt" | "links" },
+  flow: LoadedFlow
+): "WAITING" | "DONE" {
+  if (plan.kind !== "links") return "WAITING";
+  return followUpPlan(flow.graph) ? "WAITING" : "DONE";
+}
+
+/** The flow version a person started with, else the campaign's current one. */
+async function loadFlowForPerson(
+  automation: Parameters<typeof loadActiveFlow>[0],
+  userId: string
+): Promise<LoadedFlow> {
+  const openRun = await findOpenRun(automation.id, userId);
+  if (openRun) {
+    const pinned = await loadFlowVersion(openRun.flowVersionId);
+    if (pinned) return pinned;
+  }
+  return loadActiveFlow(automation);
+}
+
 function formatError(error: unknown): string {
   if (error instanceof MetaApiError) {
     return `Meta API Error ${error.code}: ${error.message}`;
@@ -192,8 +228,6 @@ function buildInlineLinkFallback(
 }
 
 type RevealAutomation = {
-  dmMessage: string;
-  linkButtonLabel: string | null;
   trackedLinks: WorkerTrackedLink[];
   instagramAccount: { instagramId: string };
 };
@@ -206,6 +240,8 @@ type RevealAutomation = {
 async function sendRevealDirectMessage(
   accessToken: string,
   automation: RevealAutomation,
+  text: string,
+  linkButtonLabel: string | null,
   userId: string,
   commenterName: string | null,
   context: string
@@ -216,7 +252,7 @@ async function sendRevealDirectMessage(
       automation.instagramAccount.instagramId,
       userId,
       renderMessageWithTracking({
-        message: automation.dmMessage,
+        message: text,
         commenterName,
         trackedLinks: automation.trackedLinks,
       })
@@ -227,13 +263,10 @@ async function sendRevealDirectMessage(
   // Try button template first; if Meta rejects it, fall back to inline links.
   const bodyText =
     renderMessageWithoutLink({
-      message: automation.dmMessage,
+      message: text,
       commenterName,
     }) || "Here's your link:";
-  const buttons = buildLinkButtons(
-    automation.trackedLinks,
-    automation.linkButtonLabel
-  );
+  const buttons = buildLinkButtons(automation.trackedLinks, linkButtonLabel);
 
   try {
     await sendDirectMessageWithLinkButton(
@@ -258,7 +291,7 @@ async function sendRevealDirectMessage(
         automation.instagramAccount.instagramId,
         userId,
         buildInlineLinkFallback(
-          automation.dmMessage,
+          text,
           commenterName,
           automation.trackedLinks,
           bodyText
@@ -326,6 +359,11 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     if (!matchResult.matched) {
       continue;
     }
+
+    // What to send comes from the campaign's flow (see lib/flows). Loaded
+    // before any pacing or usage logic so it adds nothing between claiming
+    // the send slot and sending. Never throws.
+    const flow = await loadActiveFlow(automation);
 
     const existingLog = await prisma.dmLog.findUnique({
       where: {
@@ -445,12 +483,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     // public "check your DMs" hours before the DM arrives only confuses people,
     // and a backlog of hundreds would fire it in one burst.
     // Idempotent across retries via publicReplySentAt.
-    const replyPool =
-      automation.publicReplyMessages.length > 0
-        ? automation.publicReplyMessages
-        : automation.publicReplyMessage
-          ? [automation.publicReplyMessage]
-          : [];
+    const replyPool = publicReplyPool(flow.graph);
     // While Meta rejects public replies for the app's request limit, every new
     // attempt only burns more of that budget (shared with the DMs): skip them
     // until the pause ends. A skipped public reply is retried on a later pass
@@ -697,26 +730,22 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     // With an opening DM, the private reply is a button message; tapping it
     // fires a postback that delivers the reveal (see processPostback). Without
     // one, we send the reveal text directly as today.
-    const useOpeningDm =
-      automation.openingDmEnabled &&
-      Boolean(automation.openingDmMessage) &&
-      Boolean(automation.openingDmButtonLabel);
-
+    //
     // Follow-gating: the link is revealed only after a follow. When an opening
     // DM is enabled it comes FIRST, and its button routes into the follow check
     // (opening DM → follow gate → link). Without an opening DM, we check follow
     // status at comment time: confirmed followers get the link now, everyone
     // else gets the "follow me first" prompt (re-verified on tap).
-    let sendFollowPrompt = false;
-    if (automation.requireFollow && !useOpeningDm) {
-      const alreadyFollows = await getUserFollowStatus(accessToken, commenterId);
-      sendFollowPrompt = alreadyFollows !== true;
+    let follows: boolean | null = null;
+    if (needsFollowCheck(flow.graph, "comment")) {
+      follows = await getUserFollowStatus(accessToken, commenterId);
     }
+    const plan = entryPlan(flow.graph, automation.id, "comment", follows);
 
     try {
-      if (useOpeningDm) {
+      if (plan.kind === "opening") {
         const openingText = renderMessageWithTracking({
-          message: automation.openingDmMessage as string,
+          message: plan.text,
           commenterName,
           trackedLinks: [],
         });
@@ -725,16 +754,12 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           automation.instagramAccount.instagramId,
           commentId,
           openingText,
-          automation.openingDmButtonLabel as string,
-          automation.requireFollow
-            ? `followcheck:${automation.id}`
-            : `reveal:${automation.id}`
+          plan.buttonLabel,
+          plan.payload
         );
-      } else if (sendFollowPrompt) {
+      } else if (plan.kind === "followPrompt") {
         const promptText = renderMessageWithoutLink({
-          message:
-            automation.followPromptMessage ||
-            "quick favor before i send your link. i don't make any money from this, it's free. if you want to support me, just don't unfollow after, and star the repo on github if it helps you. tap the button once you're following and i'll send it over",
+          message: plan.text,
           commenterName,
         });
         await sendPrivateReplyWithButton(
@@ -742,19 +767,19 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           automation.instagramAccount.instagramId,
           commentId,
           promptText,
-          automation.followPromptButtonLabel || "i'm following",
-          `followcheck:${automation.id}`
+          plan.buttonLabel,
+          plan.payload
         );
       } else if (automation.trackedLinks.length > 0) {
         // Try button template first; if Meta rejects it, fall back to inline links.
         const bodyText =
           renderMessageWithoutLink({
-            message: automation.dmMessage,
+            message: plan.text,
             commenterName,
           }) || "Here's your link:";
         const buttons = buildLinkButtons(
           automation.trackedLinks,
-          automation.linkButtonLabel
+          plan.linkButtonLabel
         );
 
         try {
@@ -776,7 +801,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             formatError(buttonError)
           );
           const fallbackMessage = buildInlineLinkFallback(
-            automation.dmMessage,
+            plan.text,
             commenterName,
             automation.trackedLinks,
             bodyText
@@ -797,7 +822,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         }
       } else {
         const dmMessage = renderMessageWithTracking({
-          message: automation.dmMessage,
+          message: plan.text,
           commenterName,
           trackedLinks: automation.trackedLinks,
         });
@@ -830,6 +855,15 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           `[DM Worker] ${instagramAccountId} calm for a while; pace now 1 DM / ${Math.round(faster / 1000)} s`
         );
       }
+      await recordRunStep({
+        workspaceId: automation.workspaceId,
+        automationId: automation.id,
+        instagramAccountId: automation.instagramAccountId,
+        igUserId: commenterId,
+        flowVersionId: flow.versionId,
+        nodeId: plan.nodeId,
+        status: runStatusAfter(plan, flow),
+      });
     } catch (error) {
       await releaseWorkspaceDMReservation(
         automation.workspaceId,
@@ -950,39 +984,52 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     return;
   }
 
+  // The person keeps the flow version they started with, even if the campaign
+  // was edited since; a tap with no open run uses the current version.
+  const flow = await loadFlowForPerson(automation, userId);
+
   // Follow-gate: before revealing the link, verify the user follows. On a
   // `followcheck:` tap a non-follower gets the prompt again (no quota spent);
   // on a read fallback a non-follower is silently skipped — the gate must not
   // be bypassable by just reading the DM and waiting. Following, or
   // unverifiable (null), falls through and delivers the link — fail-open so a
-  // real follower is never trapped.
-  if ((isFollowCheck || fallback) && automation.requireFollow) {
-    const follows = await getUserFollowStatus(accessToken, userId);
-    if (follows === false) {
-      if (fallback) return;
-      const promptText = renderMessageWithoutLink({
-        message:
-          automation.followPromptMessage ||
-          "quick favor before i send your link. i don't make any money from this, it's free. if you want to support me, just don't unfollow after, and star the repo on github if it helps you. tap the button once you're following and i'll send it over",
-        commenterName,
-      });
-      try {
-        await sendDirectMessageWithButton(
-          accessToken,
-          automation.instagramAccount.instagramId,
-          userId,
-          promptText,
-          automation.followPromptButtonLabel || "i'm following",
-          `followcheck:${automation.id}`
-        );
-      } catch (error) {
-        console.log(
-          "[DM Worker] Failed to re-send follow prompt:",
-          formatError(error)
-        );
-      }
-      return;
+  // real follower is never trapped. A plain reveal tap never checks.
+  let follows: boolean | null = null;
+  if (
+    (isFollowCheck || fallback) &&
+    needsFollowCheck(flow.graph, "message")
+  ) {
+    follows = await getUserFollowStatus(accessToken, userId);
+  }
+  const plan = postbackPlan(
+    flow.graph,
+    automation.id,
+    isFollowCheck ? "followcheck" : "reveal",
+    Boolean(fallback),
+    follows
+  );
+  if (plan === "skip") return;
+  if (plan.kind !== "links") {
+    const promptText = renderMessageWithoutLink({
+      message: plan.text,
+      commenterName,
+    });
+    try {
+      await sendDirectMessageWithButton(
+        accessToken,
+        automation.instagramAccount.instagramId,
+        userId,
+        promptText,
+        plan.buttonLabel,
+        plan.payload
+      );
+    } catch (error) {
+      console.log(
+        "[DM Worker] Failed to re-send follow prompt:",
+        formatError(error)
+      );
     }
+    return;
   }
 
   const usage = await reserveWorkspaceDMSend(automation.workspaceId);
@@ -1011,6 +1058,8 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     await sendRevealDirectMessage(
       accessToken,
       automation,
+      plan.text,
+      plan.linkButtonLabel,
       userId,
       commenterName,
       "postback"
@@ -1019,9 +1068,9 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     // short thank-you. It is scheduled as its own delayed job so it can go out
     // some minutes later (followUpDelayMinutes) rather than immediately. The
     // deterministic job id dedupes repeat button taps to one follow-up per user.
-    if (automation.followUpEnabled && automation.followUpMessage?.trim()) {
-      const delayMs =
-        Math.max(0, automation.followUpDelayMinutes ?? 0) * 60_000;
+    const followUp = followUpPlan(flow.graph);
+    if (followUp) {
+      const delayMs = Math.max(0, followUp.delayMinutes) * 60_000;
       await getDMQueue().add(
         FOLLOWUP_JOB_NAME,
         {
@@ -1029,6 +1078,7 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
           userId,
           automationId: automation.id,
           commenterName,
+          ...(flow.versionId !== "unsaved" && { flowVersionId: flow.versionId }),
         },
         {
           delay: delayMs,
@@ -1052,6 +1102,15 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
         dmSentAt: new Date(),
       },
       update: { status: "SENT", dmSentAt: new Date(), errorMessage: null },
+    });
+    await recordRunStep({
+      workspaceId: automation.workspaceId,
+      automationId: automation.id,
+      instagramAccountId: automation.instagramAccountId,
+      igUserId: userId,
+      flowVersionId: flow.versionId,
+      nodeId: plan.nodeId,
+      status: runStatusAfter(plan, flow),
     });
   } catch (error) {
     await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
@@ -1098,7 +1157,8 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
  * window closed because the delay was long), it is logged, not retried forever.
  */
 async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
-  const { instagramAccountId, userId, automationId, commenterName } = job.data;
+  const { instagramAccountId, userId, automationId, commenterName, flowVersionId } =
+    job.data;
 
   const automation = await prisma.automation.findFirst({
     where: { id: automationId, isActive: true },
@@ -1122,16 +1182,33 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
     return;
   }
 
+  // The text comes from the flow version the person started with; jobs queued
+  // before flows existed carry none and use the current version. The live
+  // checks above still apply, so disabling the follow-up stops it.
+  const pinned = flowVersionId ? await loadFlowVersion(flowVersionId) : null;
+  const flow = pinned ?? (await loadActiveFlow(automation));
+  const followUp = followUpPlan(flow.graph);
+  if (!followUp) return;
+
   try {
     await sendDirectMessage(
       accessToken,
       automation.instagramAccount.instagramId,
       userId,
       renderMessageWithoutLink({
-        message: automation.followUpMessage,
+        message: followUp.text,
         commenterName: commenterName ?? null,
       })
     );
+    await recordRunStep({
+      workspaceId: automation.workspaceId,
+      automationId: automation.id,
+      instagramAccountId: automation.instagramAccountId,
+      igUserId: userId,
+      flowVersionId: flow.versionId,
+      nodeId: followUp.nodeId,
+      status: "DONE",
+    });
   } catch (error) {
     console.log(
       "[DM Worker] Failed to send follow-up message:",
@@ -1277,11 +1354,12 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
     // postback path's fail-open one. Fail-open is only safe after a tap, where
     // the user has already claimed to follow; here it would hand the link to
     // anyone whose status the API happens not to resolve.
-    let sendFollowPrompt = false;
-    if (automation.requireFollow) {
-      const follows = await getUserFollowStatus(accessToken, senderId);
-      sendFollowPrompt = follows !== true;
+    const flow = await loadActiveFlow(automation);
+    let follows: boolean | null = null;
+    if (needsFollowCheck(flow.graph, "message")) {
+      follows = await getUserFollowStatus(accessToken, senderId);
     }
+    const plan = entryPlan(flow.graph, automation.id, "message", follows);
 
     const usage = await reserveWorkspaceDMSend(automation.workspaceId);
     if (!usage.allowed) {
@@ -1306,11 +1384,9 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
     }
 
     try {
-      if (sendFollowPrompt) {
+      if (plan.kind !== "links") {
         const promptText = renderMessageWithoutLink({
-          message:
-            automation.followPromptMessage ||
-            "Almost there! Follow me and tap the button below to grab your link 💛",
+          message: plan.text,
           commenterName,
         });
         await sendDirectMessageWithButton(
@@ -1318,13 +1394,15 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
           automation.instagramAccount.instagramId,
           senderId,
           promptText,
-          automation.followPromptButtonLabel || "I'm following ✅",
-          `followcheck:${automation.id}`
+          plan.buttonLabel,
+          plan.payload
         );
       } else {
         await sendRevealDirectMessage(
           accessToken,
           automation,
+          plan.text,
+          plan.linkButtonLabel,
           senderId,
           commenterName,
           "message trigger"
@@ -1333,7 +1411,8 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
         // The link has been delivered, so the appreciation follow-up applies
         // here exactly as it does after a button tap. Not scheduled behind the
         // follow prompt — no link went out yet in that branch.
-        if (automation.followUpEnabled && automation.followUpMessage?.trim()) {
+        const followUp = followUpPlan(flow.graph);
+        if (followUp) {
           await getDMQueue().add(
             FOLLOWUP_JOB_NAME,
             {
@@ -1341,9 +1420,10 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
               userId: senderId,
               automationId: automation.id,
               commenterName,
+              ...(flow.versionId !== "unsaved" && { flowVersionId: flow.versionId }),
             },
             {
-              delay: Math.max(0, automation.followUpDelayMinutes ?? 0) * 60_000,
+              delay: Math.max(0, followUp.delayMinutes) * 60_000,
               jobId: `followup_${automation.id}_${senderId}`,
             }
           );
@@ -1368,6 +1448,15 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
           dmSentAt: new Date(),
           errorMessage: null,
         },
+      });
+      await recordRunStep({
+        workspaceId: automation.workspaceId,
+        automationId: automation.id,
+        instagramAccountId: automation.instagramAccountId,
+        igUserId: senderId,
+        flowVersionId: flow.versionId,
+        nodeId: plan.nodeId,
+        status: runStatusAfter(plan, flow),
       });
     } catch (error) {
       await releaseWorkspaceDMReservation(

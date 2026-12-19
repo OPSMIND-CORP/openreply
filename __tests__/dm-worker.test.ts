@@ -21,6 +21,9 @@ const {
   mockReplyCooldownRemaining,
   mockStartReplyCooldown,
   mockSendCommentReply,
+  mockLoadFlowVersion,
+  mockFindOpenRun,
+  mockRecordRunStep,
 } = vi.hoisted(() => ({
   mockPrisma: {
     automation: {
@@ -60,6 +63,9 @@ const {
   mockReplyCooldownRemaining: vi.fn(),
   mockStartReplyCooldown: vi.fn(),
   mockSendCommentReply: vi.fn(),
+  mockLoadFlowVersion: vi.fn(),
+  mockFindOpenRun: vi.fn(),
+  mockRecordRunStep: vi.fn(),
 }));
 
 vi.mock("@/lib/db/client", () => ({
@@ -139,6 +145,21 @@ vi.mock("@/lib/queue/client", () => ({
   MESSAGE_JOB_NAME: "process-message",
 }));
 
+// The flow store talks to Postgres; the worker tests use the real converter so
+// the flow comes out of the same campaign fields the assertions describe.
+vi.mock("@/lib/flows/store", async () => {
+  const { automationToGraph } = await import("../lib/flows/convert");
+  return {
+    loadActiveFlow: vi.fn(async (a: Parameters<typeof automationToGraph>[0]) => ({
+      versionId: "v_active",
+      graph: automationToGraph(a),
+    })),
+    loadFlowVersion: mockLoadFlowVersion,
+    findOpenRun: mockFindOpenRun,
+    recordRunStep: mockRecordRunStep,
+  };
+});
+
 vi.mock("bullmq", () => {
   function MockWorker(_name: string, processor: unknown) {
     (global as Record<string, unknown>).__dmWorkerProcessor = processor;
@@ -153,6 +174,7 @@ vi.mock("bullmq", () => {
 });
 
 import { createDMWorker } from "../lib/queue/dm-worker";
+import { automationToGraph } from "../lib/flows/convert";
 
 const usagePeriodStart = new Date("2026-05-01T00:00:00.000Z");
 
@@ -241,6 +263,8 @@ beforeEach(() => {
   mockReplyCooldownRemaining.mockResolvedValue(0);
   mockStartReplyCooldown.mockResolvedValue(undefined);
   mockSendCommentReply.mockResolvedValue(undefined);
+  mockLoadFlowVersion.mockResolvedValue(null);
+  mockFindOpenRun.mockResolvedValue(null);
 
   mockPrisma.automation.findMany.mockResolvedValue([mockAutomation]);
   mockPrisma.automation.findFirst.mockResolvedValue(null);
@@ -1379,6 +1403,56 @@ describe("DM Worker — DM keyword trigger", () => {
       expect.objectContaining({
         create: expect.objectContaining({ status: "FAILED" }),
       })
+    );
+  });
+});
+
+describe("DM Worker — flow versions", () => {
+  it("un toque de botón usa la versión con la que empezó la persona, no la editada después", async () => {
+    mockFindOpenRun.mockResolvedValue({ id: "run_1", flowVersionId: "v_old" });
+    mockLoadFlowVersion.mockResolvedValue({
+      versionId: "v_old",
+      graph: automationToGraph({ ...mockAutomation, dmMessage: "Texto viejo" }),
+    });
+    mockPrisma.automation.findFirst.mockResolvedValue({
+      ...mockAutomation,
+      dmMessage: "Texto nuevo",
+    });
+
+    await getProcessor()(createMockPostbackJob());
+
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "commenter_999",
+      expect.stringContaining("Texto viejo")
+    );
+  });
+
+  it("un seguimiento encolado antes del despliegue (sin versión) sale con la versión activa", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue({
+      ...mockAutomation,
+      followUpEnabled: true,
+      followUpMessage: "gracias {username}",
+    });
+
+    await getProcessor()({
+      name: "process-followup",
+      id: "f1",
+      attemptsMade: 0,
+      data: {
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        automationId: "auto_789",
+        commenterName: "ana",
+      },
+    });
+
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "commenter_999",
+      "gracias ana"
     );
   });
 });

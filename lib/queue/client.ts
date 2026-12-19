@@ -60,6 +60,8 @@ export interface ProcessFollowUpJob {
   userId: string;
   automationId: string;
   commenterName?: string | null;
+  // Flow version the person started with; absent on jobs queued before flows.
+  flowVersionId?: string;
 }
 
 // An inbound DM from a user. Campaigns with `dmTriggerEnabled` whose keywords
