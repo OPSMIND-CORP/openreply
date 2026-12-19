@@ -1,5 +1,14 @@
 import { describe, it, expect } from "vitest";
 import { automationToGraph } from "@/lib/flows/convert";
+import {
+  DEFAULT_FOLLOW_PROMPT,
+  entryPlan,
+  followUpPlan,
+  needsFollowCheck,
+  postbackPlan,
+  publicReplyPool,
+  type EntryPath,
+} from "@/lib/flows/walk";
 import type { FlowGraph } from "@/lib/flows/graph";
 
 function chain(g: FlowGraph): string[] {
@@ -75,5 +84,95 @@ describe("automationToGraph", () => {
 
   it("trata los campos ausentes como desactivados (filas antiguas)", () => {
     expect(chain(automationToGraph({ dmMessage: "x" }))).toEqual(["trigger", "links", "end"]);
+  });
+});
+
+describe("recorredor", () => {
+  const follows: Array<boolean | null> = [true, false, null];
+  const paths: EntryPath[] = ["comment", "message"];
+
+  for (const opening of [false, true]) {
+    for (const requireFollow of [false, true]) {
+      for (const path of paths) {
+        for (const f of follows) {
+          it(`entrada ${path}, apertura=${opening}, seguir=${requireFollow}, sigue=${f}`, () => {
+            const g = automationToGraph({
+              dmMessage: "enlace",
+              openingDmEnabled: opening,
+              openingDmMessage: "hola",
+              openingDmButtonLabel: "ver",
+              requireFollow,
+            });
+            const plan = entryPlan(g, "a1", path, f);
+            const hasOpening = opening && path === "comment";
+            if (hasOpening) {
+              expect(plan).toMatchObject({
+                kind: "opening",
+                payload: requireFollow ? "followcheck:a1" : "reveal:a1",
+              });
+            } else if (requireFollow && f !== true) {
+              expect(plan).toMatchObject({ kind: "followPrompt", payload: "followcheck:a1" });
+            } else {
+              expect(plan).toMatchObject({ kind: "links", text: "enlace" });
+            }
+            expect(needsFollowCheck(g, path)).toBe(requireFollow && !hasOpening);
+          });
+        }
+      }
+    }
+  }
+
+  it("usa el aviso por defecto de cada camino", () => {
+    const g = automationToGraph({ dmMessage: "x", requireFollow: true });
+    expect(entryPlan(g, "a1", "comment", false)).toMatchObject({
+      kind: "followPrompt",
+      buttonLabel: "i'm following",
+      payload: "followcheck:a1",
+    });
+    expect(entryPlan(g, "a1", "message", null)).toMatchObject({
+      kind: "followPrompt",
+      text: DEFAULT_FOLLOW_PROMPT.message.text,
+      buttonLabel: "I'm following ✅",
+    });
+  });
+
+  it("el aviso personalizado de la campaña manda sobre el de por defecto", () => {
+    const g = automationToGraph({
+      dmMessage: "x",
+      requireFollow: true,
+      followPromptMessage: "sígueme",
+      followPromptButtonLabel: "ya",
+    });
+    expect(entryPlan(g, "a1", "message", false)).toMatchObject({ text: "sígueme", buttonLabel: "ya" });
+  });
+
+  it("en un toque de botón, si no se puede comprobar el seguimiento, entrega el enlace", () => {
+    const g = automationToGraph({ dmMessage: "x", requireFollow: true });
+    expect(postbackPlan(g, "a1", "followcheck", false, null)).toMatchObject({ kind: "links" });
+    expect(postbackPlan(g, "a1", "reveal", true, false)).toBe("skip");
+    expect(postbackPlan(g, "a1", "followcheck", false, false)).toMatchObject({
+      kind: "followPrompt",
+      payload: "followcheck:a1",
+    });
+    // un toque de «reveal» sin lectura no comprueba el seguimiento
+    expect(postbackPlan(g, "a1", "reveal", false, false)).toMatchObject({ kind: "links" });
+  });
+
+  it("el seguimiento lleva el retraso de la espera", () => {
+    const g = automationToGraph({
+      dmMessage: "x",
+      followUpEnabled: true,
+      followUpMessage: "gracias",
+      followUpDelayMinutes: 15,
+    });
+    expect(followUpPlan(g)).toEqual({ nodeId: "followup", delayMinutes: 15, text: "gracias" });
+    expect(followUpPlan(automationToGraph({ dmMessage: "x" }))).toBeNull();
+  });
+
+  it("la respuesta pública sale vacía si está desactivada", () => {
+    expect(publicReplyPool(automationToGraph({ dmMessage: "x", publicReplyMessage: "uno" }))).toEqual([]);
+    expect(
+      publicReplyPool(automationToGraph({ dmMessage: "x", publicReplyEnabled: true, publicReplyMessage: "uno" }))
+    ).toEqual(["uno"]);
   });
 });
