@@ -55,7 +55,13 @@ function describe(node: FlowNode): { title: string; summary: string } {
     case "trigger":
       return {
         title: "When someone comments",
-        summary: clip(node.data.keywords.length > 0 ? node.data.keywords.join(", ") : "Any word"),
+        summary: clip(
+          node.data.matchAnyWord
+            ? "Any word"
+            : node.data.keywords.length > 0
+              ? node.data.keywords.join(", ")
+              : "No keywords yet"
+        ),
       };
     case "opening":
       return { title: "Opening DM", summary: clip(node.data.text) };

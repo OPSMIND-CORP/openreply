@@ -1,10 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   BaseEdge,
   EdgeLabelRenderer,
   ReactFlow,
+  ReactFlowProvider,
+  useReactFlow,
   getStraightPath,
   type Edge,
   type EdgeProps,
@@ -44,7 +46,12 @@ function InsertEdge({
   markerEnd,
 }: EdgeProps<Edge<InsertEdgeData>>) {
   const [open, setOpen] = useState(false);
-  const [path, labelX, labelY] = getStraightPath({ sourceX, sourceY, targetX, targetY });
+  const [path, labelX, labelY] = getStraightPath({
+    sourceX,
+    sourceY,
+    targetX,
+    targetY,
+  });
   const insertable = data?.insertable ?? [];
 
   return (
@@ -96,6 +103,16 @@ function InsertEdge({
 const nodeTypes = { block: BlockNode };
 const edgeTypes = { default: InsertEdge };
 
+// Refits only when blocks are added or removed, without remounting the canvas.
+function AutoFit({ ids }: { ids: string }) {
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    const t = setTimeout(() => fitView({ padding: 0.2, duration: 200 }), 0);
+    return () => clearTimeout(t);
+  }, [ids, fitView]);
+  return null;
+}
+
 export default function FlowCanvas({
   graph,
   selectedNodeId,
@@ -106,41 +123,40 @@ export default function FlowCanvas({
   const { nodes, edges } = useMemo(() => {
     const base = graphToCanvas(graph);
     return {
-      nodes: base.nodes.map(
-        (n): Node<BlockNodeData> => ({
-          ...n,
-          draggable: false,
-          data: { ...n.data, selected: n.id === selectedNodeId, onRemove },
-        })
-      ),
-      edges: base.edges.map(
-        (e): Edge<InsertEdgeData> => ({
-          ...e,
-          type: "default",
-          data: { insertable: e.data?.insertable ?? [], onAdd },
-        })
-      ),
+      nodes: base.nodes.map((n): Node<BlockNodeData> => ({
+        ...n,
+        draggable: false,
+        data: { ...n.data, selected: n.id === selectedNodeId, onRemove },
+      })),
+      edges: base.edges.map((e): Edge<InsertEdgeData> => ({
+        ...e,
+        type: "default",
+        data: { insertable: e.data?.insertable ?? [], onAdd },
+      })),
     };
   }, [graph, selectedNodeId, onAdd, onRemove]);
 
   return (
-    <div className="h-[640px] w-full min-w-0 overflow-hidden rounded-lg border border-border bg-background">
-      <ReactFlow
-        key={nodes.length}
-        nodes={nodes}
-        edges={edges}
-        nodeTypes={nodeTypes}
-        edgeTypes={edgeTypes}
-        fitView
-        fitViewOptions={{ padding: 0.2 }}
-        nodesDraggable={false}
-        nodesConnectable={false}
-        elementsSelectable={false}
-        panOnDrag
-        zoomOnScroll
-        proOptions={{ hideAttribution: true }}
-        onNodeClick={(_, node) => onSelect(node.id)}
-      />
-    </div>
+    <ReactFlowProvider>
+      <div className="h-[640px] w-full min-w-0 overflow-hidden rounded-lg border border-border bg-background">
+        <ReactFlow
+          nodes={nodes}
+          edges={edges}
+          nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
+          fitView
+          fitViewOptions={{ padding: 0.2 }}
+          nodesDraggable={false}
+          nodesConnectable={false}
+          elementsSelectable={false}
+          panOnDrag
+          zoomOnScroll
+          proOptions={{ hideAttribution: true }}
+          onNodeClick={(_, node) => onSelect(node.id)}
+        >
+          <AutoFit ids={nodes.map((n) => n.id).join(",")} />
+        </ReactFlow>
+      </div>
+    </ReactFlowProvider>
   );
 }
