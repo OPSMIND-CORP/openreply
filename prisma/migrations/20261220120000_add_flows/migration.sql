@@ -50,4 +50,3 @@ ALTER TABLE "FlowRun" ADD CONSTRAINT "FlowRun_automationId_fkey" FOREIGN KEY ("a
 
 -- AddForeignKey
 ALTER TABLE "FlowRun" ADD CONSTRAINT "FlowRun_flowVersionId_fkey" FOREIGN KEY ("flowVersionId") REFERENCES "FlowVersion"("id") ON DELETE CASCADE ON UPDATE CASCADE;
-

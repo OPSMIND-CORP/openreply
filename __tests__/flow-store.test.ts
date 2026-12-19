@@ -76,4 +76,27 @@ describe("flow store", () => {
       }),
     ).resolves.toBeUndefined();
   });
+
+  it("loadActiveFlow falls back to the in-memory graph when the database fails", async () => {
+    mockPrisma.flowVersion.findUnique.mockRejectedValue(new Error("db caída"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await expect(loadActiveFlow(auto)).resolves.toEqual({
+      versionId: "unsaved",
+      graph,
+    });
+  });
+
+  it("recordRunStep does nothing for an unsaved version", async () => {
+    await recordRunStep({
+      workspaceId: "w",
+      automationId: "auto_1",
+      instagramAccountId: "ig",
+      igUserId: "u",
+      flowVersionId: "unsaved",
+      nodeId: "links",
+      status: "DONE",
+    });
+    expect(mockPrisma.flowRun.findFirst).not.toHaveBeenCalled();
+    expect(mockPrisma.flowRun.create).not.toHaveBeenCalled();
+  });
 });

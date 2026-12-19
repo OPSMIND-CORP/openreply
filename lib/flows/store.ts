@@ -22,50 +22,67 @@ export async function loadActiveFlow(
   if (!a.updatedAt) {
     return { versionId: "unsaved", graph: automationToGraph(a) };
   }
-
-  const key = {
-    automationId_sourceUpdatedAt: {
-      automationId: a.id,
-      sourceUpdatedAt: a.updatedAt,
-    },
-  };
-
-  const existing = await prisma.flowVersion.findUnique({ where: key });
-  if (existing) {
-    return { versionId: existing.id, graph: parseFlowGraph(existing.graph) };
-  }
-
-  const graph = automationToGraph(a);
-  const agg = await prisma.flowVersion.aggregate({
-    where: { automationId: a.id },
-    _max: { version: true },
-  });
-  const version = (agg._max.version ?? 0) + 1;
+  const updatedAt = a.updatedAt;
 
   try {
-    const created = await prisma.flowVersion.create({
-      data: {
+    const key = {
+      automationId_sourceUpdatedAt: {
         automationId: a.id,
-        version,
-        graph,
-        sourceUpdatedAt: a.updatedAt,
+        sourceUpdatedAt: updatedAt,
       },
-    });
-    return { versionId: created.id, graph };
+    };
+
+    const existing = await prisma.flowVersion.findUnique({ where: key });
+    if (existing) {
+      return { versionId: existing.id, graph: parseFlowGraph(existing.graph) };
+    }
+
+    const graph = automationToGraph(a);
+    const MAX_ATTEMPTS = 3;
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      const agg = await prisma.flowVersion.aggregate({
+        where: { automationId: a.id },
+        _max: { version: true },
+      });
+      const version = (agg._max.version ?? 0) + 1;
+      try {
+        const created = await prisma.flowVersion.create({
+          data: {
+            automationId: a.id,
+            version,
+            graph,
+            sourceUpdatedAt: updatedAt,
+          },
+        });
+        return { versionId: created.id, graph };
+      } catch (err) {
+        if (!isUniqueViolation(err)) throw err;
+        const winner = await prisma.flowVersion.findUnique({ where: key });
+        if (winner) {
+          return { versionId: winner.id, graph: parseFlowGraph(winner.graph) };
+        }
+        // Colisión en (automationId, version) con otro worker: reintenta.
+        if (attempt === MAX_ATTEMPTS) throw err;
+      }
+    }
+    throw new Error("no se pudo crear la versión");
   } catch (err) {
-    if (!isUniqueViolation(err)) throw err;
-    const winner = await prisma.flowVersion.findUnique({ where: key });
-    if (!winner) throw err;
-    return { versionId: winner.id, graph: parseFlowGraph(winner.graph) };
+    console.error("[Flows] No se pudo cargar la versión del flujo", err);
+    return { versionId: "unsaved", graph: automationToGraph(a) };
   }
 }
 
 export async function loadFlowVersion(
   versionId: string,
 ): Promise<LoadedFlow | null> {
-  const row = await prisma.flowVersion.findUnique({ where: { id: versionId } });
-  if (!row) return null;
-  return { versionId: row.id, graph: parseFlowGraph(row.graph) };
+  try {
+    const row = await prisma.flowVersion.findUnique({ where: { id: versionId } });
+    if (!row) return null;
+    return { versionId: row.id, graph: parseFlowGraph(row.graph) };
+  } catch (err) {
+    console.error("[Flows] No se pudo leer la versión del flujo", err);
+    return null;
+  }
 }
 
 /** La ejecución más reciente de esa persona que sigue ACTIVE o WAITING. */
@@ -73,12 +90,17 @@ export async function findOpenRun(
   automationId: string,
   igUserId: string,
 ): Promise<{ id: string; flowVersionId: string } | null> {
-  const run = await prisma.flowRun.findFirst({
-    where: { automationId, igUserId, status: { in: ["ACTIVE", "WAITING"] } },
-    orderBy: { createdAt: "desc" },
-    select: { id: true, flowVersionId: true },
-  });
-  return run ?? null;
+  try {
+    const run = await prisma.flowRun.findFirst({
+      where: { automationId, igUserId, status: { in: ["ACTIVE", "WAITING"] } },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, flowVersionId: true },
+    });
+    return run ?? null;
+  } catch (err) {
+    console.error("[Flows] No se pudo buscar la ejecución abierta", err);
+    return null;
+  }
 }
 
 /** Best effort: nunca lanza. */
@@ -91,6 +113,7 @@ export async function recordRunStep(input: {
   nodeId: string;
   status: "ACTIVE" | "WAITING" | "DONE";
 }): Promise<void> {
+  if (input.flowVersionId === "unsaved") return;
   try {
     const open = await prisma.flowRun.findFirst({
       where: {
