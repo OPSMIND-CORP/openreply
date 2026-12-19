@@ -211,6 +211,8 @@ model Automation {
   dmLogs           DmLog[]
   trackedLinks     TrackedLink[]
   linkClicks       LinkClick[]
+  flowVersions     FlowVersion[]
+  flowRuns         FlowRun[]
 
   @@index([workspaceId])
   @@index([instagramAccountId])
@@ -385,4 +387,46 @@ enum OperationalEventLevel {
   INFO
   WARNING
   ERROR
+}
+
+model FlowVersion {
+  id              String   @id @default(cuid())
+  automationId    String
+  version         Int
+  graph           Json
+  sourceUpdatedAt DateTime
+  createdAt       DateTime @default(now())
+
+  automation Automation @relation(fields: [automationId], references: [id], onDelete: Cascade)
+  runs       FlowRun[]
+
+  @@unique([automationId, sourceUpdatedAt])
+  @@unique([automationId, version])
+}
+
+enum FlowRunStatus {
+  ACTIVE
+  WAITING
+  DONE
+  FAILED
+}
+
+model FlowRun {
+  id                 String        @id @default(cuid())
+  workspaceId        String
+  automationId       String
+  flowVersionId      String
+  instagramAccountId String
+  igUserId           String
+  currentNodeId      String
+  status             FlowRunStatus @default(ACTIVE)
+  lastInboundAt      DateTime?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  automation  Automation  @relation(fields: [automationId], references: [id], onDelete: Cascade)
+  flowVersion FlowVersion @relation(fields: [flowVersionId], references: [id], onDelete: Cascade)
+
+  @@index([automationId, igUserId])
+  @@index([instagramAccountId, igUserId, status])
 }
