@@ -80,6 +80,7 @@ interface WebhookEntry {
       mid?: string;
       text?: string;
       is_echo?: boolean;
+      app_id?: string | number;
       is_deleted?: boolean;
       is_unsupported?: boolean;
       quick_reply?: { payload?: string };
@@ -95,6 +96,16 @@ export interface WebhookMessageEvent {
   senderId: string;
   /** Present when the text is a tap on one of our quick replies. */
   quickReplyPayload?: string;
+}
+
+export interface WebhookEchoEvent {
+  instagramAccountId: string;
+  /** The person the account wrote to. */
+  recipientId: string;
+  mid: string;
+  text?: string;
+  /** App that sent it, when Meta says so (ours for API sends). */
+  appId?: string;
 }
 
 export interface WebhookPostbackEvent {
@@ -270,6 +281,43 @@ export function parseReadEvents(payload: WebhookPayload): WebhookReadEvent[] {
         instagramAccountId: accountId,
         userId,
         watermark: messaging.read.watermark,
+      });
+    }
+  }
+
+  return events;
+}
+
+/**
+ * Parse echoes: messages the connected account itself sent (our automations,
+ * the inbox, or Manuel typing in the Instagram app). The worker tells ours from
+ * Manuel's by message id and app id.
+ */
+export function parseEchoEvents(payload: WebhookPayload): WebhookEchoEvent[] {
+  const events: WebhookEchoEvent[] = [];
+
+  if (payload.object !== "instagram") return events;
+
+  for (const entry of payload.entry ?? []) {
+    for (const messaging of entry.messaging ?? []) {
+      const message = messaging.message;
+      if (!message?.is_echo || message.is_deleted) continue;
+
+      const mid = message.mid;
+      const recipientId = messaging.recipient?.id;
+      const accountId = entry.id ?? messaging.sender?.id;
+      if (!mid || !recipientId || !accountId) continue;
+      if (recipientId === accountId) continue;
+
+      const text = message.text?.trim();
+      events.push({
+        instagramAccountId: accountId,
+        recipientId,
+        mid,
+        ...(text ? { text } : {}),
+        ...(message.app_id !== undefined && message.app_id !== null && String(message.app_id) !== ""
+          ? { appId: String(message.app_id) }
+          : {}),
       });
     }
   }

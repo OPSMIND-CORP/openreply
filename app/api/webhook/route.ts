@@ -3,15 +3,24 @@ import { prisma } from "@/lib/db/client";
 import { getDMQueue } from "@/lib/queue/client";
 import {
   parseCommentEvents,
+  parseEchoEvents,
   parseMessageEvents,
   parsePostbackEvents,
   parseReadEvents,
   verifyWebhookSignature,
 } from "@/lib/meta/webhook";
-import { MESSAGE_JOB_NAME, POSTBACK_JOB_NAME } from "@/lib/queue/client";
+import {
+  FLOW_ECHO_JOB_NAME,
+  MESSAGE_JOB_NAME,
+  POSTBACK_JOB_NAME,
+  flowEchoJobId,
+} from "@/lib/queue/client";
 import { Prisma } from "@/app/generated/prisma/client";
 
 const OPENING_DM_READ_FALLBACK_DELAY_MS = 5 * 60 * 1000;
+// Our own sends record their message id right after Meta answers; the echo can
+// arrive first, so it waits a few seconds before being judged.
+const ECHO_DELAY_MS = 4000;
 
 export async function GET(request: NextRequest) {
   const searchParams = request.nextUrl.searchParams;
@@ -178,6 +187,31 @@ export async function POST(request: NextRequest) {
           data: { workspaceId: account.workspaceId },
         });
       }
+    }
+
+    // Messages the account itself sent: if one is not ours, Manuel is writing by
+    // hand and the bot goes quiet. Never lets a bad echo fail the webhook.
+    try {
+      const echoEvents = parseEchoEvents(
+        payload as Parameters<typeof parseEchoEvents>[0]
+      );
+      for (const event of echoEvents) {
+        await queue.add(
+          FLOW_ECHO_JOB_NAME,
+          {
+            instagramAccountId: event.instagramAccountId,
+            recipientId: event.recipientId,
+            mid: event.mid,
+            ...(event.appId ? { appId: event.appId } : {}),
+          },
+          {
+            delay: ECHO_DELAY_MS,
+            jobId: flowEchoJobId(event.instagramAccountId, event.mid),
+          }
+        );
+      }
+    } catch (err) {
+      console.error("[Flows] Could not queue echoes:", err);
     }
 
     // If a user reads the opening DM and never taps the button, deliver the

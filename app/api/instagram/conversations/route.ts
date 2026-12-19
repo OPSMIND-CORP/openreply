@@ -7,6 +7,7 @@ import {
   MetaApiError,
 } from "@/lib/meta/client";
 import { decryptToken } from "@/lib/meta/oauth";
+import { pauseRunsForManual } from "@/lib/flows/runtime";
 
 export interface ConversationListItem {
   id: string;
@@ -140,6 +141,13 @@ export async function POST(request: NextRequest) {
       body.recipientId,
       text
     );
+    // Written by hand from the inbox: the bot's open conversations with this
+    // person go quiet (the echo carries our app id, so it would not pause them).
+    try {
+      await pauseRunsForManual(account.id, body.recipientId);
+    } catch (pauseErr) {
+      console.error("[Flows] Could not pause the runs after an inbox send:", pauseErr);
+    }
     return NextResponse.json({ success: true, data: result });
   } catch (err) {
     console.error("[Conversations] Send error:", err);
