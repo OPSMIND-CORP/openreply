@@ -12,8 +12,9 @@
  * follow / email / follow-up steps arrive in later turns.
  */
 
-import { useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { type AccountOption } from "@/components/account-select";
 import CampaignPreview, { type PreviewTab } from "@/components/campaign-preview";
 import TriggerPanel, {
@@ -25,6 +26,9 @@ import FollowPanel from "@/components/flow/panels/follow-panel";
 import LinksPanel from "@/components/flow/panels/links-panel";
 import FollowUpPanel from "@/components/flow/panels/followup-panel";
 import { Section } from "@/components/flow/panels/ui";
+import FlowCanvas from "@/components/flow/flow-canvas";
+import { automationToGraph } from "@/lib/flows/convert";
+import type { OptionalBlock } from "@/lib/flows/canvas";
 import { readCache, writeCache } from "@/lib/client-cache";
 import {
   IMPORT_QUEUE_KEY,
@@ -66,8 +70,19 @@ interface CampaignBuilderProps {
   campaignId?: string;
 }
 
-export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderProps) {
+// useSearchParams needs a Suspense boundary for the prerendered build.
+export default function CampaignBuilder(props: CampaignBuilderProps) {
+  return (
+    <Suspense fallback={<div className="panel h-64 rounded" />}>
+      <CampaignBuilderInner {...props} />
+    </Suspense>
+  );
+}
+
+function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
   const router = useRouter();
+  const pathname = usePathname();
+  const formView = useSearchParams().get("vista") === "formulario";
 
   const [loading, setLoading] = useState(mode === "edit");
   const [notFound, setNotFound] = useState(false);
@@ -119,6 +134,8 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
   const [followUpDelayMinutes, setFollowUpDelayMinutes] = useState(0);
 
   const [previewTab, setPreviewTab] = useState<PreviewTab>("dm");
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>("trigger");
+  const [sideTab, setSideTab] = useState<"block" | "preview">("block");
 
   // CSV import queue. When present, each save advances to the next row instead
   // of returning to the campaigns list.
@@ -133,6 +150,70 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
         .filter(Boolean),
     [keywordText]
   );
+
+  // The canvas is a view of the same state the form edits: the graph is derived
+  // from it with the same converter the worker uses on the saved campaign.
+  const graph = useMemo(
+    () =>
+      automationToGraph({
+        keywords: matchMode === "any" ? [] : keywords,
+        matchAnyWord: matchMode === "any",
+        postId: triggerScope === "specific" ? postId : null,
+        matchAnyPost: triggerScope === "any",
+        pendingNextReel: triggerScope === "next",
+        dmTriggerEnabled,
+        dmMessage,
+        openingDmEnabled,
+        openingDmMessage: openingDmEnabled ? openingDmMessage : null,
+        openingDmButtonLabel: openingDmEnabled ? openingDmButtonLabel : null,
+        linkButtonLabel: linkButtonLabel.trim() || "Open link",
+        requireFollow,
+        followPromptMessage: requireFollow ? followPromptMessage.trim() : "",
+        followPromptButtonLabel: requireFollow
+          ? followPromptButtonLabel.trim() || "i'm following"
+          : "",
+        followUpEnabled,
+        followUpMessage: followUpEnabled ? followUpMessage.trim() : "",
+        followUpDelayMinutes: followUpEnabled ? followUpDelayMinutes : 0,
+        publicReplyEnabled,
+        publicReplyMessages: publicReplyEnabled
+          ? publicReplyMessages.map((m) => m.trim()).filter(Boolean)
+          : [],
+      }),
+    [
+      matchMode, keywords, triggerScope, postId, dmTriggerEnabled, dmMessage,
+      openingDmEnabled, openingDmMessage, openingDmButtonLabel, linkButtonLabel,
+      requireFollow, followPromptMessage, followPromptButtonLabel,
+      followUpEnabled, followUpMessage, followUpDelayMinutes,
+      publicReplyEnabled, publicReplyMessages,
+    ]
+  );
+
+  // Adding turns an option on (filling example texts only when empty); removing
+  // turns it off without clearing any text, like the form's toggles.
+  const handleAdd = useCallback((block: OptionalBlock) => {
+    if (block === "opening") {
+      setOpeningDmEnabled(true);
+      setOpeningDmMessage((cur) => cur.trim() ? cur : "Want the link? Tap below 👇");
+      setOpeningDmButtonLabel((cur) => cur.trim() ? cur : "Send it");
+      setSelectedNodeId("opening");
+    } else if (block === "followGate") {
+      setRequireFollow(true);
+      setSelectedNodeId("follow");
+    } else {
+      setFollowUpEnabled(true);
+      setFollowUpMessage((cur) => cur.trim() ? cur : "Hope it helps, {username}!");
+      setSelectedNodeId("followup");
+    }
+    setSideTab("block");
+  }, []);
+
+  const handleRemove = useCallback((nodeId: string) => {
+    if (nodeId === "opening") setOpeningDmEnabled(false);
+    else if (nodeId === "follow") setRequireFollow(false);
+    else if (nodeId === "wait" || nodeId === "followup") setFollowUpEnabled(false);
+    setSelectedNodeId((cur) => (cur === nodeId ? "trigger" : cur));
+  }, []);
 
   // Fetch the connected account's real avatar for the preview (cache-first so
   // it shows instantly on a return visit instead of a blank circle).
@@ -487,6 +568,145 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
     );
   }
 
+  const triggerPanel = (
+    <TriggerPanel
+      name={name}
+      onNameChange={setName}
+      accounts={accounts}
+      selectedAccountId={selectedAccountId}
+      onAccountChange={(id) => {
+        setSelectedAccountId(id);
+        setPostId(null);
+        setPostUrl(null);
+        setPostThumb(null);
+      }}
+      triggerScope={triggerScope}
+      onTriggerScopeChange={setTriggerScope}
+      postId={postId}
+      usedPosts={usedPosts}
+      onPostSelect={handlePostSelect}
+      matchMode={matchMode}
+      onMatchModeChange={setMatchMode}
+      keywordText={keywordText}
+      onKeywordTextChange={setKeywordText}
+      dmTriggerEnabled={dmTriggerEnabled}
+      onDmTriggerEnabledChange={setDmTriggerEnabled}
+      publicReplyEnabled={publicReplyEnabled}
+      onPublicReplyEnabledChange={setPublicReplyEnabled}
+      publicReplyMessages={publicReplyMessages}
+      onPublicReplyMessagesChange={setPublicReplyMessages}
+    />
+  );
+  const openingPanel = (
+    <OpeningPanel
+      enabled={openingDmEnabled}
+      onEnabledChange={setOpeningDmEnabled}
+      message={openingDmMessage}
+      onMessageChange={setOpeningDmMessage}
+      buttonLabel={openingDmButtonLabel}
+      onButtonLabelChange={setOpeningDmButtonLabel}
+    />
+  );
+  const followPanel = (
+    <FollowPanel
+      enabled={requireFollow}
+      onEnabledChange={setRequireFollow}
+      message={followPromptMessage}
+      onMessageChange={setFollowPromptMessage}
+      buttonLabel={followPromptButtonLabel}
+      onButtonLabelChange={setFollowPromptButtonLabel}
+    />
+  );
+  const linksPanel = (
+    <LinksPanel
+      dmMessage={dmMessage}
+      onDmMessageChange={setDmMessage}
+      linkOpen={linkOpen}
+      onLinkOpen={() => setLinkOpen(true)}
+      destinationUrl={trackedDestinationUrl}
+      onDestinationUrlChange={setTrackedDestinationUrl}
+      onDestinationUrlBlur={ensureLinkToken}
+      buttonLabel={linkButtonLabel}
+      onButtonLabelChange={setLinkButtonLabel}
+      secondLinkOpen={secondLinkOpen}
+      onSecondLinkOpen={() => setSecondLinkOpen(true)}
+      secondaryDestinationUrl={secondaryDestinationUrl}
+      onSecondaryDestinationUrlChange={setSecondaryDestinationUrl}
+      secondaryButtonLabel={secondaryButtonLabel}
+      onSecondaryButtonLabelChange={setSecondaryButtonLabel}
+    />
+  );
+  const followUpPanel = (
+    <FollowUpPanel
+      enabled={followUpEnabled}
+      onEnabledChange={setFollowUpEnabled}
+      message={followUpMessage}
+      onMessageChange={setFollowUpMessage}
+      delayMinutes={followUpDelayMinutes}
+      onDelayMinutesChange={setFollowUpDelayMinutes}
+    />
+  );
+  const preview = (
+    <CampaignPreview
+      tab={previewTab}
+      onTabChange={setPreviewTab}
+      username={username}
+      avatarUrl={avatarUrl}
+      postThumb={postThumb}
+      caption={postCaption}
+      sampleComment={keywords[0] ?? ""}
+      dmTriggerEnabled={dmTriggerEnabled}
+      publicReplyEnabled={publicReplyEnabled}
+      publicReplyMessage={publicReplyMessages.find((m) => m.trim()) ?? ""}
+      openingDmEnabled={openingDmEnabled}
+      openingDmMessage={openingDmMessage}
+      openingDmButtonLabel={openingDmButtonLabel}
+      revealMessage={dmMessage}
+      hasLink={Boolean(trackedDestinationUrl.trim())}
+      linkButtonLabel={linkButtonLabel || "Open link"}
+      linkUrl={trackedDestinationUrl.trim() || undefined}
+      hasSecondLink={
+        secondLinkOpen && Boolean(secondaryDestinationUrl.trim())
+      }
+      secondLinkButtonLabel={secondaryButtonLabel || "Open link"}
+      requireFollow={requireFollow}
+      followPromptMessage={followPromptMessage}
+      followPromptButtonLabel={followPromptButtonLabel || "i'm following"}
+      followUpEnabled={followUpEnabled}
+      followUpMessage={followUpMessage}
+      followUpDelayMinutes={followUpDelayMinutes}
+    />
+  );
+
+  const blockPanel = (() => {
+    switch (selectedNodeId) {
+      case "opening":
+        return (
+          <>
+            {openingPanel}
+            {(!openingDmMessage.trim() || !openingDmButtonLabel.trim()) && (
+              <p className="mt-2 text-xs text-warning">
+                Add a message and a button label or this block is skipped
+              </p>
+            )}
+          </>
+        );
+      case "follow":
+        return followPanel;
+      case "links":
+        return linksPanel;
+      case "wait":
+      case "followup":
+        return followUpPanel;
+      case "end":
+        return <p className="text-sm text-muted">The conversation ends here.</p>;
+      default:
+        return triggerPanel;
+    }
+  })();
+
+  const viewHref = formView ? pathname : `${pathname}?vista=formulario`;
+
   return (
     <div className="space-y-6">
       {importQueue && (
@@ -522,6 +742,13 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
           )}
         </div>
         <div className="ml-auto flex items-center gap-2">
+          <Link
+            href={viewHref}
+            replace
+            className="mr-1 text-xs text-muted underline-offset-2 hover:text-foreground hover:underline"
+          >
+            {formView ? "View as canvas" : "View as form"}
+          </Link>
           {importQueue && (
             <button
               type="button"
@@ -563,129 +790,70 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
         </div>
       </div>
 
-      {/* min-w-0 on the cells: a grid item defaults to min-width:auto, so a
-          long string widens the whole page instead of wrapping. */}
-      <div className="grid gap-6 lg:grid-cols-[300px_1fr] lg:gap-8">
-      {/* Left: controls */}
-      <div className="space-y-8 min-w-0">
-        {error && (
-          <div className="rounded border border-error/20 bg-error/10 p-3 text-sm text-error">
-            {error}
-          </div>
-        )}
-
-        <TriggerPanel
-          name={name}
-          onNameChange={setName}
-          accounts={accounts}
-          selectedAccountId={selectedAccountId}
-          onAccountChange={(id) => {
-            setSelectedAccountId(id);
-            setPostId(null);
-            setPostUrl(null);
-            setPostThumb(null);
-          }}
-          triggerScope={triggerScope}
-          onTriggerScopeChange={setTriggerScope}
-          postId={postId}
-          usedPosts={usedPosts}
-          onPostSelect={handlePostSelect}
-          matchMode={matchMode}
-          onMatchModeChange={setMatchMode}
-          keywordText={keywordText}
-          onKeywordTextChange={setKeywordText}
-          dmTriggerEnabled={dmTriggerEnabled}
-          onDmTriggerEnabledChange={setDmTriggerEnabled}
-          publicReplyEnabled={publicReplyEnabled}
-          onPublicReplyEnabledChange={setPublicReplyEnabled}
-          publicReplyMessages={publicReplyMessages}
-          onPublicReplyMessagesChange={setPublicReplyMessages}
-        />
-
-        <Section title="They will get">
-          <OpeningPanel
-            enabled={openingDmEnabled}
-            onEnabledChange={setOpeningDmEnabled}
-            message={openingDmMessage}
-            onMessageChange={setOpeningDmMessage}
-            buttonLabel={openingDmButtonLabel}
-            onButtonLabelChange={setOpeningDmButtonLabel}
-          />
-          <FollowPanel
-            enabled={requireFollow}
-            onEnabledChange={setRequireFollow}
-            message={followPromptMessage}
-            onMessageChange={setFollowPromptMessage}
-            buttonLabel={followPromptButtonLabel}
-            onButtonLabelChange={setFollowPromptButtonLabel}
-          />
-        </Section>
-
-        <Section title="And then, they will get">
-          <LinksPanel
-            dmMessage={dmMessage}
-            onDmMessageChange={setDmMessage}
-            linkOpen={linkOpen}
-            onLinkOpen={() => setLinkOpen(true)}
-            destinationUrl={trackedDestinationUrl}
-            onDestinationUrlChange={setTrackedDestinationUrl}
-            onDestinationUrlBlur={ensureLinkToken}
-            buttonLabel={linkButtonLabel}
-            onButtonLabelChange={setLinkButtonLabel}
-            secondLinkOpen={secondLinkOpen}
-            onSecondLinkOpen={() => setSecondLinkOpen(true)}
-            secondaryDestinationUrl={secondaryDestinationUrl}
-            onSecondaryDestinationUrlChange={setSecondaryDestinationUrl}
-            secondaryButtonLabel={secondaryButtonLabel}
-            onSecondaryButtonLabelChange={setSecondaryButtonLabel}
-          />
-          <FollowUpPanel
-            enabled={followUpEnabled}
-            onEnabledChange={setFollowUpEnabled}
-            message={followUpMessage}
-            onMessageChange={setFollowUpMessage}
-            delayMinutes={followUpDelayMinutes}
-            onDelayMinutesChange={setFollowUpDelayMinutes}
-          />
-        </Section>
-      </div>
-
-      {/* Right: preview */}
-      <div>
-        <p className="mb-4 text-sm text-muted">Preview</p>
-        <div className="flex min-w-0 justify-center lg:sticky lg:top-6 lg:block">
-          <CampaignPreview
-            tab={previewTab}
-            onTabChange={setPreviewTab}
-            username={username}
-            avatarUrl={avatarUrl}
-            postThumb={postThumb}
-            caption={postCaption}
-            sampleComment={keywords[0] ?? ""}
-            dmTriggerEnabled={dmTriggerEnabled}
-            publicReplyEnabled={publicReplyEnabled}
-            publicReplyMessage={publicReplyMessages.find((m) => m.trim()) ?? ""}
-            openingDmEnabled={openingDmEnabled}
-            openingDmMessage={openingDmMessage}
-            openingDmButtonLabel={openingDmButtonLabel}
-            revealMessage={dmMessage}
-            hasLink={Boolean(trackedDestinationUrl.trim())}
-            linkButtonLabel={linkButtonLabel || "Open link"}
-            linkUrl={trackedDestinationUrl.trim() || undefined}
-            hasSecondLink={
-              secondLinkOpen && Boolean(secondaryDestinationUrl.trim())
-            }
-            secondLinkButtonLabel={secondaryButtonLabel || "Open link"}
-            requireFollow={requireFollow}
-            followPromptMessage={followPromptMessage}
-            followPromptButtonLabel={followPromptButtonLabel || "i'm following"}
-            followUpEnabled={followUpEnabled}
-            followUpMessage={followUpMessage}
-            followUpDelayMinutes={followUpDelayMinutes}
-          />
+      {error && (
+        <div className="rounded border border-error/20 bg-error/10 p-3 text-sm text-error">
+          {error}
         </div>
-      </div>
-      </div>
+      )}
+
+      {formView ? (
+        /* min-w-0 on the cells: a grid item defaults to min-width:auto, so a
+           long string widens the whole page instead of wrapping. */
+        <div className="grid gap-6 lg:grid-cols-[300px_1fr] lg:gap-8">
+          <div className="min-w-0 space-y-8">
+            {triggerPanel}
+            <Section title="They will get">
+              {openingPanel}
+              {followPanel}
+            </Section>
+            <Section title="And then, they will get">
+              {linksPanel}
+              {followUpPanel}
+            </Section>
+          </div>
+          <div>
+            <p className="mb-4 text-sm text-muted">Preview</p>
+            <div className="flex min-w-0 justify-center lg:sticky lg:top-6 lg:block">
+              {preview}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_380px] lg:gap-8">
+          <div className="min-w-0">
+            <FlowCanvas
+              graph={graph}
+              selectedNodeId={selectedNodeId}
+              onSelect={setSelectedNodeId}
+              onAdd={handleAdd}
+              onRemove={handleRemove}
+            />
+          </div>
+          <div className="min-w-0">
+            <div className="mb-4 flex gap-1 border-b border-border">
+              {(["block", "preview"] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setSideTab(t)}
+                  className={`-mb-px border-b-2 px-3 py-2 text-sm font-medium ${
+                    sideTab === t
+                      ? "border-accent text-foreground"
+                      : "border-transparent text-muted hover:text-foreground"
+                  }`}
+                >
+                  {t === "block" ? "Block" : "Preview"}
+                </button>
+              ))}
+            </div>
+            {sideTab === "block" ? (
+              <div className="space-y-4">{blockPanel}</div>
+            ) : (
+              <div className="flex min-w-0 justify-center lg:block">{preview}</div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
