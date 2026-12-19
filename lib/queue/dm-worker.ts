@@ -2,11 +2,15 @@ import { Worker, type Job } from "bullmq";
 import {
   getDMQueue,
   getRedisConnection,
+  FLOW_ECHO_JOB_NAME,
+  FLOW_RESCUE_JOB_NAME,
   FLOW_STEP_JOB_NAME,
   MESSAGE_JOB_NAME,
   POSTBACK_JOB_NAME,
   FOLLOWUP_JOB_NAME,
   type DmQueueJob,
+  type FlowEchoJob,
+  type FlowRescueJob,
   type FlowStepJob,
   type ProcessCommentJob,
   type ProcessMessageJob,
@@ -76,6 +80,8 @@ import {
 
 import {
   firstBlockNeedsFollowCheck,
+  handleFlowEcho,
+  handleFlowRescue,
   handleFlowStep,
   hasOpenFlowRun,
   noteInbound,
@@ -1539,6 +1545,12 @@ async function touchInbound(instagramId: string, userId: string): Promise<void> 
 async function processJob(job: Job<DmQueueJob>): Promise<void> {
   if (job.name === FLOW_STEP_JOB_NAME) {
     return handleFlowStep((job as Job<FlowStepJob>).data);
+  }
+  if (job.name === FLOW_RESCUE_JOB_NAME) {
+    return handleFlowRescue((job as Job<FlowRescueJob>).data);
+  }
+  if (job.name === FLOW_ECHO_JOB_NAME) {
+    return handleFlowEcho((job as Job<FlowEchoJob>).data);
   }
   if (job.name === POSTBACK_JOB_NAME) {
     return processPostback(job as Job<ProcessPostbackJob>);

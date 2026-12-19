@@ -144,6 +144,8 @@ vi.mock("@/lib/queue/client", () => ({
   FOLLOWUP_JOB_NAME: "process-followup",
   MESSAGE_JOB_NAME: "process-message",
   FLOW_STEP_JOB_NAME: "flow-step",
+  FLOW_RESCUE_JOB_NAME: "flow-rescue",
+  FLOW_ECHO_JOB_NAME: "flow-echo",
 }));
 
 // The conversation engine's runtime is covered in flow-routing.test.ts; for
@@ -153,6 +155,8 @@ vi.mock("@/lib/flows/runtime", () => ({
   routeFlowTap: vi.fn().mockResolvedValue(false),
   noteInbound: vi.fn().mockResolvedValue(undefined),
   handleFlowStep: vi.fn(),
+  handleFlowRescue: vi.fn(),
+  handleFlowEcho: vi.fn(),
   hasOpenFlowRun: vi.fn().mockResolvedValue(false),
   firstBlockNeedsFollowCheck: vi.fn().mockReturnValue(false),
   startRunFromComment: vi.fn(),

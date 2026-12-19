@@ -7,6 +7,7 @@ const {
   mockSendPrivateReplyWithButtons,
   mockSendCommentReply,
   mockSendDirectMessage,
+  mockSendDirectMessageWithButtons,
 } = vi.hoisted(() => ({
   mockPrisma: {
     automation: { findMany: vi.fn(), findFirst: vi.fn() },
@@ -21,11 +22,13 @@ const {
     operationalEvent: { create: vi.fn() },
     flowRun: {
       findFirst: vi.fn(),
+      findMany: vi.fn(),
+      findUnique: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
       updateMany: vi.fn(),
     },
-    flowMessage: { create: vi.fn(), delete: vi.fn() },
+    flowMessage: { create: vi.fn(), delete: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
     lead: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
     trackedLink: { findMany: vi.fn() },
   },
@@ -34,6 +37,7 @@ const {
   mockSendPrivateReplyWithButtons: vi.fn(),
   mockSendCommentReply: vi.fn(),
   mockSendDirectMessage: vi.fn(),
+  mockSendDirectMessageWithButtons: vi.fn(),
 }));
 
 vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
@@ -55,7 +59,7 @@ vi.mock("@/lib/meta/client", () => {
     sendPrivateReplyWithLinkButton: vi.fn(),
     sendDirectMessage: mockSendDirectMessage,
     sendDirectMessageWithButton: vi.fn(),
-    sendDirectMessageWithButtons: vi.fn(),
+    sendDirectMessageWithButtons: mockSendDirectMessageWithButtons,
     sendDirectMessageWithLinkButton: vi.fn(),
     sendDirectMessageWithQuickReplies: vi.fn(),
     getUserFollowStatus: vi.fn().mockResolvedValue(true),
@@ -103,12 +107,15 @@ vi.mock("@/lib/billing/usage", () => ({
 vi.mock("@/lib/ops/worker-health", () => ({ recordWorkerAlert: vi.fn() }));
 
 vi.mock("@/lib/queue/client", () => ({
-  getDMQueue: () => ({ add: mockQueueAdd }),
+  getDMQueue: () => ({ add: mockQueueAdd, remove: vi.fn().mockResolvedValue(1) }),
   getRedisConnection: vi.fn(),
   POSTBACK_JOB_NAME: "process-postback",
   FOLLOWUP_JOB_NAME: "process-followup",
   MESSAGE_JOB_NAME: "process-message",
   FLOW_STEP_JOB_NAME: "flow-step",
+  FLOW_RESCUE_JOB_NAME: "flow-rescue",
+  FLOW_ECHO_JOB_NAME: "flow-echo",
+  flowRescueJobId: (runId: string) => `flowrescue_${runId}`,
   flowStepJobId: (runId: string, step: number, kind: string, extra?: string) =>
     `flowstep_${runId}_${step}_${kind}${extra ? `_${extra}` : ""}`,
 }));
@@ -161,6 +168,7 @@ vi.mock("bullmq", () => ({
 }));
 
 import { createDMWorker } from "../lib/queue/dm-worker";
+import { loadFlowVersion } from "../lib/flows/store";
 
 type Processor = (job: Record<string, unknown>) => Promise<void>;
 function processor(): Processor {
@@ -226,6 +234,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockPrisma.instagramAccount.findUnique.mockResolvedValue({ id: "row_1", workspaceId: "ws_1" });
   mockPrisma.flowRun.findFirst.mockResolvedValue(null);
+  mockPrisma.flowRun.findMany.mockResolvedValue([]);
+  mockPrisma.flowRun.findUnique.mockResolvedValue(null);
+  mockPrisma.flowMessage.findFirst.mockResolvedValue(null);
+  mockPrisma.flowMessage.update.mockResolvedValue({});
   mockPrisma.flowRun.create.mockResolvedValue({});
   mockPrisma.flowRun.update.mockResolvedValue({});
   mockPrisma.flowRun.updateMany.mockResolvedValue({ count: 0 });
@@ -357,5 +369,142 @@ describe("Flow routing", () => {
 
     expect(mockQueueAdd).not.toHaveBeenCalled();
     expect(mockPrisma.automation.findMany).toHaveBeenCalledTimes(1);
+  });
+
+  describe("rescue and Manuel", () => {
+    const rescueGraph = {
+      schema: 1,
+      start: "trigger",
+      promisedResourceNodeId: "r1",
+      nodes: {
+        trigger: { ...graph.nodes.trigger, out: { next: "q1" } },
+        q1: {
+          type: "question",
+          data: { text: "Budget?", field: "budget", choices: [], timeoutMinutes: 2000 },
+          out: { answer: "end" },
+        },
+        r1: {
+          type: "resource",
+          data: { text: "Your guide", label: "Guide", url: "https://example.com/guide" },
+          out: { next: "end" },
+        },
+        end: { type: "end", data: {}, out: {} },
+      },
+    };
+    const hoursAgo = (h: number) => new Date(Date.now() - h * 60 * 60 * 1000);
+    const runRow = (over: Record<string, unknown> = {}) => ({
+      id: "run_r",
+      workspaceId: "ws_1",
+      automationId: "auto_1",
+      flowVersionId: "v_r",
+      instagramAccountId: "row_1",
+      igUserId: "u_1",
+      currentNodeId: "q1",
+      status: "WAITING",
+      waitingFor: "reply",
+      waitingNodeId: "q1",
+      waitUntil: null,
+      lastInboundAt: hoursAgo(23),
+      resourceSentAt: null,
+      pausedReason: null,
+      stepCount: 3,
+      vars: {},
+      result: null,
+      automation: {
+        instagramAccount: { instagramId: "ig_1", accessToken: "enc" },
+        trackedLinks: [],
+      },
+      ...over,
+    });
+    const rescueJob = { name: "flow-rescue", id: "flowrescue_run_r", attemptsMade: 0, data: { runId: "run_r" } };
+    const echoJob = (data: Record<string, unknown>) => ({
+      name: "flow-echo",
+      id: "echo_1",
+      attemptsMade: 0,
+      data: { instagramAccountId: "ig_1", recipientId: "u_1", mid: "mid_x", ...data },
+    });
+
+    beforeEach(() => {
+      vi.mocked(loadFlowVersion).mockResolvedValue({
+        versionId: "v_r",
+        graph: rescueGraph,
+      } as never);
+      mockPrisma.flowRun.updateMany.mockResolvedValue({ count: 1 });
+      mockSendDirectMessageWithButtons.mockResolvedValue({ recipient_id: "u_1", message_id: "mid_res" });
+    });
+
+    it("at 23 h without an answer it sends the promised resource and abandons", async () => {
+      mockPrisma.flowRun.findUnique.mockResolvedValue(runRow());
+      await processor()(rescueJob);
+
+      expect(mockSendDirectMessageWithButtons).toHaveBeenCalledTimes(1);
+      expect(mockSendDirectMessageWithButtons.mock.calls[0][3]).toBe("Your guide");
+      expect(mockPrisma.flowRun.updateMany.mock.calls[0][0].data).toMatchObject({
+        status: "ABANDONED",
+        waitingFor: null,
+      });
+      expect(mockPrisma.flowRun.updateMany.mock.calls[0][0].data.resourceSentAt).toBeInstanceOf(Date);
+    });
+
+    it("does not resend a resource the person already has", async () => {
+      mockPrisma.flowRun.findUnique.mockResolvedValue(runRow({ resourceSentAt: hoursAgo(5) }));
+      await processor()(rescueJob);
+
+      expect(mockSendDirectMessageWithButtons).not.toHaveBeenCalled();
+      expect(mockPrisma.flowRun.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("a paused run gets no rescue", async () => {
+      mockPrisma.flowRun.findUnique.mockResolvedValue(runRow({ status: "PAUSED", pausedReason: "manual" }));
+      await processor()(rescueJob);
+
+      expect(mockSendDirectMessageWithButtons).not.toHaveBeenCalled();
+      expect(mockSendDirectMessage).not.toHaveBeenCalled();
+      expect(mockPrisma.flowRun.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("an echo that did not come from the engine pauses the open runs", async () => {
+      mockPrisma.flowMessage.findFirst.mockResolvedValue(null);
+      mockPrisma.flowRun.findMany.mockResolvedValue([{ id: "run_r", workspaceId: "ws_1" }]);
+      await processor()(echoJob({}));
+
+      expect(mockPrisma.flowRun.updateMany.mock.calls[0][0]).toMatchObject({
+        where: { id: { in: ["run_r"] } },
+        data: { status: "PAUSED", pausedReason: "manual" },
+      });
+      // Manuel is already on it: the lead no longer needs him.
+      expect(mockPrisma.lead.create.mock.calls[0][0].data).toMatchObject({ needsManuel: false });
+    });
+
+    it("an echo of a message the engine sent does not pause", async () => {
+      mockPrisma.flowMessage.findFirst.mockResolvedValue({ id: "fm_9" });
+      mockPrisma.flowRun.findMany.mockResolvedValue([{ id: "run_r", workspaceId: "ws_1" }]);
+      await processor()(echoJob({}));
+      expect(mockPrisma.flowRun.updateMany).not.toHaveBeenCalled();
+
+      // Unknown mid but sent by this app (e.g. a phase-1 reply): also ours.
+      vi.stubEnv("INSTAGRAM_APP_ID", "app_1");
+      mockPrisma.flowMessage.findFirst.mockResolvedValue(null);
+      await processor()(echoJob({ appId: "app_1" }));
+      vi.unstubAllEnvs();
+      expect(mockPrisma.flowRun.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("a queued step of a paused run sends nothing", async () => {
+      mockPrisma.flowRun.findUnique.mockResolvedValue(runRow({ status: "PAUSED", pausedReason: "manual" }));
+      await processor()({
+        name: "flow-step",
+        id: "step_1",
+        attemptsMade: 0,
+        data: {
+          runId: "run_r",
+          event: { kind: "reply", text: "5k", nodeId: "q1", at: new Date().toISOString() },
+        },
+      });
+
+      expect(mockSendDirectMessage).not.toHaveBeenCalled();
+      expect(mockSendDirectMessageWithButtons).not.toHaveBeenCalled();
+      expect(mockPrisma.flowRun.updateMany).not.toHaveBeenCalled();
+    });
   });
 });

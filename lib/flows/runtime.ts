@@ -13,9 +13,13 @@ import {
 } from "@/lib/meta/client";
 import { decryptToken } from "@/lib/meta/oauth";
 import {
+  FLOW_RESCUE_JOB_NAME,
   FLOW_STEP_JOB_NAME,
+  flowRescueJobId,
   flowStepJobId,
   getDMQueue,
+  type FlowEchoJob,
+  type FlowRescueJob,
   type FlowStepEventJob,
   type FlowStepJob,
 } from "@/lib/queue/client";
@@ -36,6 +40,8 @@ import { DEFAULT_FOLLOW_PROMPT } from "./walk";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const OPEN_STATUSES = ["ACTIVE", "WAITING", "PAUSED"] as const;
+/** The rescue fires an hour before Meta closes the 24 h window. */
+const RESCUE_AFTER_MS = 23 * 60 * 60 * 1000;
 
 /** A run only counts as open while its last sign of life is within the 24 h window. */
 function freshWhere() {
@@ -130,7 +136,9 @@ function stateDiff(row: RunRow, s: RunState, graph: FlowGraph) {
   if (s.nodeId !== row.currentNodeId) data.currentNodeId = s.nodeId;
   if (s.status !== row.status) data.status = s.status;
   if (s.waitingFor !== (row.waitingFor ?? null)) data.waitingFor = s.waitingFor;
-  const waitingNodeId = s.status === "WAITING" ? s.nodeId : null;
+  // A run paused by Manuel keeps the wait it was in.
+  const waitingNodeId =
+    s.status === "WAITING" || (s.status === "PAUSED" && s.waitingFor) ? s.nodeId : null;
   if (waitingNodeId !== (row.waitingNodeId ?? null)) data.waitingNodeId = waitingNodeId;
   if ((s.waitUntil?.getTime() ?? null) !== (row.waitUntil?.getTime() ?? null))
     data.waitUntil = s.waitUntil;
@@ -224,6 +232,14 @@ function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null)
     async send(msg: OutboundMessage, nodeId: string, attempt: number) {
       // 24 h window: never DM outside it.
       if (!lastInboundAt || Date.now() - lastInboundAt.getTime() > DAY_MS) return "windowClosed";
+
+      // Manuel may have taken over after this step was read: re-check right
+      // before anything leaves. Throwing retries the step, which then sees PAUSED.
+      const live = await prisma.flowRun.findUnique({
+        where: { id: row.id },
+        select: { status: true },
+      });
+      if (live?.status === "PAUSED") throw new Error(`Run ${row.id} is paused`);
 
       // The promised resource goes out at most once per run, whatever the step count.
       if (graph.promisedResourceNodeId === nodeId) {
@@ -379,9 +395,16 @@ async function dispatch(
  * event retried once (the engine drops it if it no longer applies).
  */
 export async function handleFlowStep(job: FlowStepJob): Promise<void> {
-  const ev = reviveEvent(job.event);
+  await applyEvent(job.runId, reviveEvent(job.event));
+}
+
+async function applyEvent(
+  runId: string,
+  ev: EngineEvent,
+  opts: { rescue?: boolean } = {}
+): Promise<void> {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const row = await loadRunRow(job.runId);
+    const row = await loadRunRow(runId);
     if (!row) return;
     const loaded = await loadFlowVersion(row.flowVersionId);
     if (!loaded) {
@@ -394,7 +417,11 @@ export async function handleFlowStep(job: FlowStepJob): Promise<void> {
         ? ev.at
         : state.lastInboundAt;
     const fx = buildEffects(row, loaded.graph, inbound);
-    const next = await advance(loaded.graph, state, ev, fx);
+    let next = await advance(loaded.graph, state, ev, fx);
+    // The rescue delivers the promised resource and closes the conversation.
+    if (opts.rescue && next.resourceSentAt && !state.resourceSentAt) {
+      next = { ...next, status: "ABANDONED", waitingFor: null, waitUntil: null };
+    }
     const data = stateDiff(row, next, loaded.graph);
     if (Object.keys(data).length === 0) return;
     const res = await prisma.flowRun.updateMany({
@@ -414,6 +441,103 @@ export async function handleFlowStep(job: FlowStepJob): Promise<void> {
       return;
     }
   }
+}
+
+// ─── Rescue: the promised resource always arrives ──────────────────────────────
+
+/**
+ * (Re)arms the rescue of a run for 23 h after its last inbound message: the
+ * delayed job is removed by its id and added again.
+ */
+export async function scheduleRescue(runId: string, lastInboundAt: Date): Promise<void> {
+  const queue = getDMQueue();
+  const jobId = flowRescueJobId(runId);
+  await queue.remove(jobId).catch(() => 0);
+  await queue.add(
+    FLOW_RESCUE_JOB_NAME,
+    { runId } satisfies FlowRescueJob,
+    { delay: Math.max(0, lastInboundAt.getTime() + RESCUE_AFTER_MS - Date.now()), jobId }
+  );
+}
+
+/**
+ * Fires ~23 h after the last inbound message. Re-reads the run: delivers the
+ * promised resource only if it was never sent and the window is still open;
+ * a PAUSED (Manuel) or DONE run gets nothing.
+ */
+export async function handleFlowRescue(job: FlowRescueJob): Promise<void> {
+  const row = await prisma.flowRun.findUnique({
+    where: { id: job.runId },
+    select: { status: true, resourceSentAt: true, lastInboundAt: true, flowVersionId: true },
+  });
+  if (!row) return;
+  if (row.status === "PAUSED" || row.status === "DONE") return;
+  if (row.resourceSentAt || !row.lastInboundAt) return;
+  const dueAt = row.lastInboundAt.getTime() + RESCUE_AFTER_MS;
+  if (Date.now() < dueAt - 60_000) {
+    // A newer message moved the deadline but the old job was still running
+    // when it was removed: arm the right one.
+    await scheduleRescue(job.runId, row.lastInboundAt);
+    return;
+  }
+  const loaded = await loadFlowVersion(row.flowVersionId);
+  if (!loaded?.graph.promisedResourceNodeId) return;
+  await applyEvent(job.runId, { kind: "resourceRequest", at: new Date() }, { rescue: true });
+}
+
+// ─── Manuel writes by hand ──────────────────────────────────────────────────────
+
+/**
+ * Pauses every open run of the person whose campaign has its own graph
+ * (phase-1 runs are left alone: their echoes are the usual automatic replies).
+ * Bumps `stepCount` so a step that already read the run cannot save over it.
+ */
+export async function pauseRunsForManual(
+  instagramAccountRowId: string,
+  igUserId: string
+): Promise<number> {
+  const runs = await prisma.flowRun.findMany({
+    where: {
+      instagramAccountId: instagramAccountRowId,
+      igUserId,
+      status: { in: ["ACTIVE", "WAITING"] },
+      automation: { activeFlowVersionId: { not: null } },
+      ...freshWhere(),
+    },
+    select: { id: true, workspaceId: true },
+  });
+  if (!runs.length) return 0;
+  await prisma.flowRun.updateMany({
+    where: { id: { in: runs.map((r) => r.id) }, status: { in: ["ACTIVE", "WAITING"] } },
+    data: { status: "PAUSED", pausedReason: "manual", stepCount: { increment: 1 } },
+  });
+  // Manuel is already on it.
+  await upsertLead({
+    workspaceId: runs[0].workspaceId,
+    instagramAccountId: instagramAccountRowId,
+    igUserId,
+    needsManuel: false,
+  });
+  return runs.length;
+}
+
+/**
+ * An echo is a message our account sent. Ours (a recorded mid, or sent by this
+ * app) is ignored; anything else is Manuel writing by hand: the bot goes quiet.
+ */
+export async function handleFlowEcho(job: FlowEchoJob): Promise<void> {
+  const known = await prisma.flowMessage.findFirst({
+    where: { mid: job.mid },
+    select: { id: true },
+  });
+  if (known) return;
+  // Sent by this very app but not recorded (a phase-1 reply, the follow-up...).
+  // Inbox sends are paused by the inbox route itself, not by their echo.
+  const ourApp = process.env.INSTAGRAM_APP_ID;
+  if (job.appId && ourApp && job.appId === ourApp) return;
+  const rowId = await accountRowId(job.instagramAccountId);
+  if (!rowId) return;
+  await pauseRunsForManual(rowId, job.recipientId);
 }
 
 // ─── Entry: first message of a campaign with its own graph ─────────────────────
@@ -626,6 +750,13 @@ export async function recordFirstSend(
     username: input.commenterName,
     runId: first.runId,
   });
+  if (input.inboundAt) {
+    try {
+      await scheduleRescue(first.runId, input.inboundAt);
+    } catch (err) {
+      console.error(`[Flows] Could not arm the rescue of run ${first.runId}:`, errText(err));
+    }
+  }
   if (first.after.status === "ACTIVE") {
     await getDMQueue().add(
       FLOW_STEP_JOB_NAME,
@@ -651,15 +782,26 @@ export async function noteInbound(
   igUserId: string,
   at: Date
 ): Promise<void> {
+  const where = {
+    instagramAccountId: instagramAccountRowId,
+    igUserId,
+    status: { in: [...OPEN_STATUSES] },
+    ...freshWhere(),
+  };
+  const runs = await prisma.flowRun.findMany({ where, select: { id: true } });
+  if (!runs.length) return;
   await prisma.flowRun.updateMany({
-    where: {
-      instagramAccountId: instagramAccountRowId,
-      igUserId,
-      status: { in: [...OPEN_STATUSES] },
-      ...freshWhere(),
-    },
+    where: { id: { in: runs.map((r) => r.id) } },
     data: { lastInboundAt: at },
   });
+  // The rescue is part of the guarantee, but never costs the person their reply.
+  for (const r of runs) {
+    try {
+      await scheduleRescue(r.id, at);
+    } catch (err) {
+      console.error(`[Flows] Could not arm the rescue of run ${r.id}:`, errText(err));
+    }
+  }
 }
 
 function parseFlowPayload(

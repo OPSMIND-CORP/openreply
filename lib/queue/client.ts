@@ -89,17 +89,43 @@ export interface FlowStepJob {
   event: FlowStepEventJob;
 }
 
+// Rescue: ~23 h after the person's last message, deliver the promised resource.
+export interface FlowRescueJob {
+  runId: string;
+}
+
+// A message the connected account sent (an echo): Manuel writing by hand, or ours.
+export interface FlowEchoJob {
+  instagramAccountId: string;
+  recipientId: string;
+  mid: string;
+  appId?: string;
+}
+
 export type DmQueueJob =
   | ProcessCommentJob
   | ProcessPostbackJob
   | ProcessFollowUpJob
   | ProcessMessageJob
-  | FlowStepJob;
+  | FlowStepJob
+  | FlowRescueJob
+  | FlowEchoJob;
 
 export const POSTBACK_JOB_NAME = "process-postback";
 export const FOLLOWUP_JOB_NAME = "process-followup";
 export const MESSAGE_JOB_NAME = "process-message";
 export const FLOW_STEP_JOB_NAME = "flow-step";
+export const FLOW_RESCUE_JOB_NAME = "flow-rescue";
+export const FLOW_ECHO_JOB_NAME = "flow-echo";
+
+/** One delayed rescue job per run (BullMQ forbids ":" in ids). */
+export function flowRescueJobId(runId: string): string {
+  return `flowrescue_${runId}`;
+}
+
+export function flowEchoJobId(instagramAccountId: string, mid: string): string {
+  return `flowecho_${instagramAccountId}_${Buffer.from(mid).toString("base64url")}`;
+}
 
 /**
  * Deterministic id for a flow step. BullMQ forbids ":" in ids, so anything
