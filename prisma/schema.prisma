@@ -86,6 +86,7 @@ model Workspace {
   aiUsage           AiUsage[]
 
   leads             Lead[]
+  audioAssets       AudioAsset[]
   members           WorkspaceMember[]
   invitations       WorkspaceInvitation[]
   instagramAccounts InstagramAccount[]
@@ -529,4 +530,23 @@ model AiUsage {
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
   @@unique([workspaceId, month])
+}
+
+// Audios Manuel recorded, already converted to m4a. The bytes live here (not on
+// disk) so they are in the database backups and both web and worker can read them.
+// List queries must never select `data`.
+model AudioAsset {
+  id          String   @id @default(cuid())
+  workspaceId String
+  name        String
+  transcript  String?
+  mime        String
+  size        Int
+  durationSec Int
+  data        Bytes
+  createdAt   DateTime @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
 }

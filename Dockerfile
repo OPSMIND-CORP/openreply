@@ -34,9 +34,10 @@ WORKDIR /app
 ENV NODE_ENV=production
 
 # scripts/cron.sh calls the /api/cron routes with wget, which node:20-slim does
-# not include.
+# not include. ffmpeg (with ffprobe) converts uploaded audios to m4a for the
+# flow "Audio" block (lib/audio/convert.ts); web and worker both run from this image.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends wget ca-certificates \
+ && apt-get install -y --no-install-recommends wget ca-certificates ffmpeg \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /app/node_modules ./node_modules
