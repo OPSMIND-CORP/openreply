@@ -11,6 +11,7 @@ import { useState } from "react";
 import { AlertCircle, Check, Mic, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import AudioAdder from "@/components/audio/audio-adder";
 import AudioPlayer from "@/components/audio/audio-player";
+import TranscribeButton from "@/components/audio/transcribe-button";
 import { type AudioItem, formatDuration, formatSize, useAudioLibrary } from "@/components/audio/audio-library";
 
 const FIELD =
@@ -34,6 +35,7 @@ function Row({
   const [transcript, setTranscript] = useState(audio.transcript ?? "");
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
   async function saveEdit() {
@@ -146,15 +148,25 @@ function Row({
             />
           </div>
           <div className="space-y-1.5">
-            <label htmlFor={`transcript-${audio.id}`} className="block text-xs font-semibold text-foreground">
-              Transcript (optional)
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor={`transcript-${audio.id}`} className="block text-xs font-semibold text-foreground">
+                Transcript (optional)
+              </label>
+              <TranscribeButton
+                source={{ id: audio.id }}
+                hasText={transcript.trim() !== ""}
+                disabled={busy}
+                onText={setTranscript}
+                onBusy={setTranscribing}
+                onError={setMessage}
+              />
+            </div>
             <textarea
               id={`transcript-${audio.id}`}
               value={transcript}
-              maxLength={4000}
+              maxLength={6000}
               rows={4}
-              disabled={busy}
+              disabled={busy || transcribing}
               onChange={(e) => setTranscript(e.target.value)}
               className={`${FIELD} resize-y`}
             />
@@ -166,7 +178,7 @@ function Row({
             <button
               type="button"
               onClick={() => void saveEdit()}
-              disabled={busy}
+              disabled={busy || transcribing}
               className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-sm font-semibold text-white hover:bg-accent-hover disabled:opacity-60"
             >
               <Check className="h-4 w-4" />
@@ -191,7 +203,7 @@ function Row({
           {audio.transcript}
         </p>
       ) : (
-        <p className="text-xs italic text-muted">No transcript. Add one so the AI knows what this audio says.</p>
+        <p className="text-xs italic text-muted">No transcript. Press Edit and Transcribe audio so the AI knows what this audio says.</p>
       )}
 
       <div className="flex flex-wrap items-center gap-1.5 text-xs">

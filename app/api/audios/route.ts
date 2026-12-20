@@ -8,13 +8,13 @@ import {
   convertToM4a,
 } from "@/lib/audio/convert";
 import { signedAudioUrl } from "@/lib/audio/sign";
+import { MAX_TRANSCRIPT } from "@/lib/audio/transcribe";
 import { campaignsUsingAudios } from "@/lib/audio/usage";
 import { canManageWorkspace, getCurrentWorkspaceContext } from "@/lib/workspace-access";
 
 export const dynamic = "force-dynamic";
 
 const MAX_NAME = 80;
-const MAX_TRANSCRIPT = 4000;
 // The multipart envelope adds a little to the file itself.
 const MAX_BODY_BYTES = MAX_AUDIO_UPLOAD_BYTES + 64 * 1024;
 

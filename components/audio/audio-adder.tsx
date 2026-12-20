@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Mic, RotateCcw, Square, Trash2, Upload, X } from "lucide-react";
 import AudioPlayer from "./audio-player";
+import TranscribeButton from "./transcribe-button";
 import { type AudioItem, formatDuration } from "./audio-library";
 import { MAX_RECORD_SECONDS, useRecorder } from "./use-recorder";
 
@@ -50,6 +51,7 @@ export default function AudioAdder({
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
   const [progress, setProgress] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const submitting = useRef(false);
@@ -226,22 +228,33 @@ export default function AudioAdder({
           </div>
 
           <div className="space-y-1.5">
-            <label htmlFor={`${idPrefix}-transcript`} className="block text-xs font-semibold text-foreground">
-              Transcript (optional)
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor={`${idPrefix}-transcript`} className="block text-xs font-semibold text-foreground">
+                Transcript (optional)
+              </label>
+              <TranscribeButton
+                key={draft.url}
+                source={draft}
+                hasText={transcript.trim() !== ""}
+                disabled={saving}
+                onText={setTranscript}
+                onBusy={setTranscribing}
+                onError={setError}
+              />
+            </div>
             <textarea
               id={`${idPrefix}-transcript`}
               value={transcript}
-              maxLength={4000}
+              maxLength={6000}
               rows={4}
-              disabled={saving}
+              disabled={saving || transcribing}
               onChange={(e) => setTranscript(e.target.value)}
-              placeholder="Type what you say in the audio"
+              placeholder="Press Transcribe audio, or type what you say"
               className={`${FIELD} resize-y`}
             />
             <p className="text-xs text-muted">
-              The AI reads this to know what the person already heard, so it does not repeat it or contradict it. Write
-              what you say in the audio.
+              The AI reads this to know what the person already heard, so it does not repeat it or contradict it.
+              Check it before saving: names are often misheard.
             </p>
           </div>
 
@@ -266,7 +279,7 @@ export default function AudioAdder({
           <button
             type="button"
             onClick={save}
-            disabled={saving}
+            disabled={saving || transcribing}
             className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent-hover disabled:opacity-60"
           >
             {saving && <Loader2 className="h-4 w-4 animate-spin" />}

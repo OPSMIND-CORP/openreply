@@ -60,7 +60,7 @@ import { DEFAULT_FOLLOW_PROMPT } from "./walk";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Longest transcript kept in the conversation text of an audio. */
-const AUDIO_TEXT_MAX = 600;
+const AUDIO_TEXT_MAX = 950;
 /** Pause after a sent audio before the next message, so the audio reaches the chat first. */
 const AUDIO_SETTLE_MS = 3_000;
 const OPEN_STATUSES = ["ACTIVE", "WAITING", "PAUSED"] as const;

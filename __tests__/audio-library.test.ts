@@ -25,6 +25,7 @@ vi.mock("@/lib/audio/convert", async (orig) => ({
 
 import { NextRequest } from "next/server";
 import { DELETE, GET, POST } from "@/app/api/audios/route";
+import { POST as TRANSCRIBE } from "@/app/api/audios/transcribe/route";
 
 const mk = (id: string, workspaceId: string, name = id): Row => ({
   id,
@@ -123,6 +124,22 @@ describe("audio library", () => {
     const del = await DELETE(new NextRequest(url("?id=audio_ws1"), { method: "DELETE" }));
     expect(del.status).toBe(403);
     expect((await GET()).status).toBe(200);
+  });
+});
+
+describe("transcribing", () => {
+  it("only an owner or admin, and only an audio of their own workspace, reaches the transcriber", async () => {
+    process.env.STT_URL = "http://stt.test";
+    const stt = vi.fn(async () => Response.json({ text: " Hola [música]\n qué tal" }));
+    vi.stubGlobal("fetch", stt);
+    const call = (id: string) => TRANSCRIBE(new NextRequest(url(`/transcribe?id=${id}`), { method: "POST" }));
+    expect((await call("audio_ws2")).status).toBe(404);
+    h.ctx.value = { workspaceId: "ws1", role: "MEMBER" };
+    expect((await call("audio_ws1")).status).toBe(403);
+    expect(stt).not.toHaveBeenCalled();
+    h.ctx.value = { workspaceId: "ws1", role: "OWNER" };
+    expect(await (await call("audio_ws1")).json()).toEqual({ success: true, data: { transcript: "Hola qué tal" } });
+    vi.unstubAllGlobals();
   });
 });
 
