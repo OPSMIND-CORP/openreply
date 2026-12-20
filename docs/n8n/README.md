@@ -53,7 +53,7 @@ Además del tope de OpenReply, pon uno en OpenAI: en el panel de OpenAI, tu proy
 
 - La firma es `sha256=<hex>` de `HMAC-SHA256(secreto, "<timestamp>.<cuerpo>")` con la marca de tiempo en segundos (`X-OpenReply-Timestamp`), igual que `lib/flows/notify.ts`.
 - El cuerpo se firma tal cual llegó (opción *Raw Body* del Webhook), pero el nodo Crypto lo recibe como texto UTF-8. Con JSON válido es idéntico byte a byte; si llegase algo que no es UTF-8 válido, la firma no coincidiría y se rechaza (falla seguro).
-- Probada contra n8n 2.35.7 real (con un OpenAI simulado en local; el OpenAI de verdad no se ha llamado nunca).
+- Probada en n8n 2.35.7 con OpenAI real (20/12/2026): contesta en 2,5-8 s y cada turno cuesta unos 0,001-0,003 $.
 
 ## Errores
 
