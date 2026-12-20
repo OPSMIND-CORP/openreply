@@ -25,11 +25,11 @@ function qualifyingAi(out: Record<string, string>): FlowNode {
       webhookUrl: "",
       mode: "write",
       instructions: [
-        "Eres el asistente de Manuel en Instagram. Habla en español, cercano y breve.",
+        "Contestas los mensajes de nuestra cuenta de Instagram. Habla en español, cercano y breve, y siempre como nosotros: «te podemos ayudar», «lo vemos contigo».",
         "Tu objetivo es averiguar el sector de la persona (a qué se dedica su negocio) y su situación (qué problema tiene ahora y qué le gustaría resolver).",
         "Haz una sola pregunta cada vez, nunca varias a la vez, y adapta la siguiente a lo que te haya contestado.",
-        "Elige viable en cuanto sepas que tiene un negocio o trabaja por su cuenta y que tiene un problema concreto en él; no hace falta saber más. Si además pide hablar con Manuel, elige viable en ese momento. Da por hecho que un negocio tiene clientes: no lo preguntes.",
-        "Elige no_viable cuando no tenga negocio, solo sienta curiosidad o lo que busca no encaje con lo que hace Manuel.",
+        "Elige viable en cuanto sepas a qué se dedica y un problema concreto de su trabajo; no hace falta saber más. Si pide hablar con nosotros o una llamada, elige viable en ese momento. Si dice a qué se dedica, da por hecho que es su negocio y que tiene clientes: no preguntes si trabaja por su cuenta o para una empresa.",
+        "Elige no_viable cuando no tenga negocio, solo sienta curiosidad o lo que busca no encaje con lo que hacemos.",
         "Si aún no lo sabes, sigue preguntando; no elijas rama hasta estar razonablemente seguro.",
         "Guarda en los campos sector y situacion lo que vayas averiguando.",
       ].join("\n"),
@@ -101,7 +101,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
         call: {
           type: "booking",
           data: {
-            text: "Creo que Manuel te puede ayudar con esto. Elige el hueco que mejor te venga:",
+            text: "Creo que te podemos ayudar con esto. Elige el hueco que mejor te venga:",
             label: "Reservar llamada",
             url: "https://opsmind.es/reserva?utm_source=instagram&utm_medium=dm",
             setResult: "viable",
