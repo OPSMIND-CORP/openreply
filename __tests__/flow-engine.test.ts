@@ -461,16 +461,23 @@ describe("flow engine: AI block", () => {
     expect(out2.waitingFor).toBe("reply");
   });
 
-  it("turns exhausted: the next reply leaves by noReply without calling the AI again", async () => {
+  it("turns exhausted: the AI reads the last reply only to decide, says nothing more and always leaves the block", async () => {
     const g = aiGraph({ maxTurns: 2 });
-    const f = fakeFx({ ai: [dec.reply("uno"), dec.reply("dos")] });
-    let s = await advance(g, run({ nodeId: "ai" }), { kind: "start" }, f.fx);
-    s = await advance(g, s, { kind: "reply", text: "a", nodeId: "ai", at: NOW }, f.fx);
-    expect(s.aiTurns).toBe(2);
-    s = await advance(g, s, { kind: "reply", text: "b", nodeId: "ai", at: NOW }, f.fx);
-    expect(f.aiCalls).toHaveLength(2);
-    expect(texts(f)).toEqual(["uno", "dos", "NR"]);
-    expect(s.status).toBe("DONE");
+    const endings: [AiDecision, string][] = [
+      [dec.branch("viable"), "V"],
+      [{ kind: "error", reason: "http_502", costUsd: 0 }, "NR"],
+      [dec.reply("otra pregunta"), "NR"], // never sent: no turns left
+    ];
+    for (const [ending, exit] of endings) {
+      const f = fakeFx({ ai: [dec.reply("uno"), dec.reply("dos"), ending] });
+      let s = await advance(g, run({ nodeId: "ai" }), { kind: "start" }, f.fx);
+      s = await advance(g, s, { kind: "reply", text: "a", nodeId: "ai", at: NOW }, f.fx);
+      expect(s.aiTurns).toBe(2);
+      s = await advance(g, s, { kind: "reply", text: "b", nodeId: "ai", at: NOW }, f.fx);
+      expect(f.aiCalls.map((c) => c.input.mode)).toEqual(["write", "write", "decide"]);
+      expect(texts(f)).toEqual(["uno", "dos", exit]);
+      expect(s.status).toBe("DONE");
+    }
   });
 
   it("no reply in time leaves by noReply; entering the block again resets the turns", async () => {

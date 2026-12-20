@@ -188,7 +188,7 @@ export default function AiPanel({
               />
             </Field>
           )}
-          <Field label="Maximum turns" hint="How many times the AI is asked in this block. Between 1 and 10. Empty uses 4.">
+          <Field label="Maximum turns" hint="How many times the AI talks in this block. After the last one it still reads the final reply and picks a branch, without writing. Between 1 and 10. Empty uses 4.">
             <Line
               type="number"
               value={d.maxTurns ?? ""}

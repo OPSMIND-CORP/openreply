@@ -431,21 +431,23 @@ async function aiTurn(
 ): Promise<{ state: RunState } | { next: NodeId | undefined }> {
   const d = node.data;
   if (!reply) s.aiTurns = 0;
-  if (s.aiTurns >= (d.maxTurns ?? AI_DEFAULT_MAX_TURNS)) return { next: port(node, "noReply") };
+  // Out of turns: the AI still reads this last reply, but only to pick a branch; it says nothing more.
+  const last = s.aiTurns >= (d.maxTurns ?? AI_DEFAULT_MAX_TURNS);
+  const mode = last ? "decide" : d.mode;
   s.aiTurns++;
 
   const decision = await fx.callAi(id, s.stepCount, {
-    mode: d.mode,
+    mode,
     instructions: d.instructions,
     branches: d.branches,
     maxChars: d.maxChars ?? 400,
     vars: { ...s.vars },
     ...(reply ? { trigger: reply } : {}),
   });
-  if (decision.kind === "error") return { next: port(node, "error") };
+  if (decision.kind === "error") return { next: port(node, last ? "noReply" : "error") };
 
   // Decide mode never talks, whatever the answer says.
-  const message = d.mode === "write" ? decision.message : null;
+  const message = mode === "write" ? decision.message : null;
   if (message) {
     // Each part takes its own step number, so a retry resends only what is missing.
     for (const [i, part] of splitAiMessage(message).entries()) {
@@ -476,6 +478,8 @@ async function aiTurn(
       s.resourceSentAt = fx.now();
     }
   }
+
+  if (last) return { next: port(node, "noReply") };
 
   // "reply" and "resourceRequest": wait for the person, with the block's timer.
   if (d.timeoutMinutes > 0) {
