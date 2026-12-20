@@ -151,11 +151,12 @@
         200
       ],
       "notes": "Elige aquí tu credencial de OpenAI.",
-      "notesInFlow": true
+      "notesInFlow": true,
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {
-        "jsCode": "// IMPORTANTE: estos precios (USD por millón de tokens) hay que COMPROBARLOS contra los precios actuales de\n// OpenAI (https://openai.com/api/pricing) y actualizarlos aquí cuando cambien o cambies de modelo.\n// Si el modelo no está en la tabla se usa el más caro, para que el tope de gasto de OpenReply no se quede corto.\nconst PRICES = {\n  'gpt-6-luna': { input: 0.10, cachedInput: 0.01, output: 0.50 },\n  'gpt-6.1-terra': { input: 1.00, cachedInput: 0.05, output: 5.00 },\n};\n\nconst prep = $('Preparar petición').first().json;\nconst resp = $input.first().json;\nconst choice = resp && resp.choices && resp.choices[0];\nconst content = choice && choice.message && choice.message.content;\nconst u = resp.usage || {};\nconst promptTokens = Number(u.prompt_tokens) || 0;\nconst cachedTokens = Math.min(Number(u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens) || 0, promptTokens);\nconst completionTokens = Number(u.completion_tokens) || 0;\n\nconst known = PRICES[prep.model];\nconst price = known || Object.values(PRICES).reduce((a, b) => (b.output > a.output ? b : a));\nconst costUsd = Math.round(\n  (((promptTokens - cachedTokens) * price.input + cachedTokens * price.cachedInput + completionTokens * price.output) / 1e6) * 1e8\n) / 1e8;\n\nlet parsed = null;\ntry {\n  parsed = JSON.parse(content);\n} catch (e) {\n  parsed = null;\n}\nif (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) parsed = {};\n\nconst allowed = new Set([...prep.branches, 'pide_recurso']);\nlet branch = typeof parsed.branch === 'string' && allowed.has(parsed.branch) ? parsed.branch : null;\n\nconst fields = {};\nif (parsed.fields && typeof parsed.fields === 'object' && !Array.isArray(parsed.fields)) {\n  for (const [k, v] of Object.entries(parsed.fields)) {\n    if (v === null || v === undefined || typeof v === 'object') continue;\n    const s = String(v).trim();\n    if (s) fields[String(k).slice(0, 60)] = s.slice(0, 500);\n  }\n}\n\nlet message = null;\nif (prep.mode === 'write' && branch === null && typeof parsed.message === 'string' && parsed.message.trim()) {\n  message = parsed.message.trim();\n}\n// En modo decidir la rama es obligatoria: si el modelo no dio una válida, branch queda null y OpenReply lo trata como error.\nreturn [{ json: { branch, fields, message, usage: { costUsd } } }];\n"
+        "jsCode": "// IMPORTANTE: estos precios (USD por millón de tokens) hay que COMPROBARLOS contra los precios actuales de\n// OpenAI (https://openai.com/api/pricing) y actualizarlos aquí cuando cambien o cambies de modelo.\n// Si el modelo no está en la tabla se usa el más caro, para que el tope de gasto de OpenReply no se quede corto.\nconst PRICES = {\n  'gpt-6-luna': { input: 0.10, cachedInput: 0.01, output: 0.50 },\n  'gpt-6.1-terra': { input: 1.00, cachedInput: 0.05, output: 5.00 },\n};\n\nconst prep = $('Preparar petición').first().json;\nconst resp = $input.first().json;\nconst choice = resp && resp.choices && resp.choices[0];\nconst content = choice && choice.message && choice.message.content;\nconst u = resp.usage || {};\nconst promptTokens = Number(u.prompt_tokens) || 0;\nconst cachedTokens = Math.min(Number(u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens) || 0, promptTokens);\nconst completionTokens = Number(u.completion_tokens) || 0;\n\nconst known = PRICES[prep.model];\nconst price = known || Object.values(PRICES).reduce((a, b) => (b.output > a.output ? b : a));\nconst costUsd = Math.round(\n  (((promptTokens - cachedTokens) * price.input + cachedTokens * price.cachedInput + completionTokens * price.output) / 1e6) * 1e8\n) / 1e8;\n\n// Cualquier cosa que OpenReply no pueda usar se devuelve como ERROR (HTTP 502 + {\"error\": ...}) y no como\n// una respuesta válida vacía: así «rama desconocida» o «el modelo no contestó JSON» nunca se confunden con\n// «seguir hablando» (branch null en modo redactar). El coste va igualmente en el error si OpenAI llegó a cobrar.\nconst fail = (reason) => ({ json: { ok: false, body: { error: reason, usage: { costUsd } } } });\n\nif (resp && resp.error) {\n  const e = resp.error;\n  return [fail('OpenAI: ' + String((e && (e.message || e.description)) || 'error').slice(0, 200))];\n}\nif (!choice || !choice.message) return [fail('OpenAI: respuesta sin choices')];\nif (choice.message.refusal || typeof content !== 'string' || !content.trim()) {\n  return [fail('el modelo no contestó: ' + String(choice.message.refusal || 'sin contenido').slice(0, 200))];\n}\n\nlet parsed = null;\ntry {\n  parsed = JSON.parse(content);\n} catch (e) {\n  parsed = null;\n}\nif (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [fail('el modelo no devolvió un objeto JSON')];\n\nconst allowed = new Set([...prep.branches, 'pide_recurso']);\nlet branch = null;\nif (parsed.branch !== null && parsed.branch !== undefined) {\n  if (typeof parsed.branch !== 'string' || !allowed.has(parsed.branch)) {\n    return [fail('rama desconocida: ' + JSON.stringify(parsed.branch).slice(0, 80))];\n  }\n  branch = parsed.branch;\n}\n\nconst fields = {};\nif (parsed.fields && typeof parsed.fields === 'object' && !Array.isArray(parsed.fields)) {\n  for (const [k, v] of Object.entries(parsed.fields)) {\n    if (v === null || v === undefined || typeof v === 'object') continue;\n    const s = String(v).trim();\n    if (s) fields[String(k).slice(0, 60)] = s.slice(0, 500);\n  }\n}\n\nlet message = null;\nif (prep.mode === 'decide') {\n  // Decidir: la rama es obligatoria y no hay mensaje.\n  if (branch === null) return [fail('modo decidir sin rama')];\n} else if (branch === null) {\n  // Redactar y seguir hablando: hace falta el mensaje.\n  if (typeof parsed.message !== 'string' || !parsed.message.trim()) return [fail('modo redactar sin rama y sin mensaje')];\n  message = parsed.message.trim();\n}\nreturn [{ json: { ok: true, body: { branch, fields, message, usage: { costUsd } } } }];\n"
       },
       "id": "a1000000-0000-4000-8000-000000000009",
       "name": "Calcular coste",
@@ -169,7 +170,7 @@
     {
       "parameters": {
         "respondWith": "json",
-        "responseBody": "={{ $json }}",
+        "responseBody": "={{ $json.body }}",
         "options": {
           "responseCode": 200
         }
@@ -179,8 +180,59 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
+        2160,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "b2000000-0000-4000-8000-000000000002",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000011",
+      "name": "¿Respuesta válida?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
         1920,
         200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.body }}",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "id": "a1000000-0000-4000-8000-000000000012",
+      "name": "Responder error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2160,
+        320
       ]
     }
   ],
@@ -273,7 +325,25 @@
       "main": [
         [
           {
+            "node": "¿Respuesta válida?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Respuesta válida?": {
+      "main": [
+        [
+          {
             "node": "Responder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Responder error",
             "type": "main",
             "index": 0
           }

@@ -4,8 +4,11 @@
 Recibe la petición firmada, comprueba la firma, pregunta a OpenAI y devuelve la rama, los datos y el mensaje, junto con lo que ha costado la llamada.
 
 ```
-Webhook → Preparar firma → HMAC → Verificar firma → ¿Firma válida? ─sí→ Preparar petición → OpenAI → Calcular coste → Responder
-                                                                    └no→ Responder 401   (nunca llega a OpenAI)
+Webhook → Preparar firma → HMAC → Verificar firma → ¿Firma válida?
+    sí → Preparar petición → OpenAI → Calcular coste → ¿Respuesta válida?
+             sí → Responder (200)
+             no → Responder error (502)
+    no → Responder 401   (nunca llega a OpenAI)
 ```
 
 ## 1. Importar
@@ -27,7 +30,7 @@ Así el secreto no está en el archivo ni en una variable de entorno. No hace fa
 
 ## 4. Activar y copiar la URL
 
-1. Activa el flujo (interruptor *Active*).
+1. Guarda y pulsa **Publish** (en n8n 2.x ya no hay interruptor *Active*; sin publicar solo funciona la URL de prueba).
 2. Abre el nodo **Webhook OpenReply** y copia la **Production URL** (acaba en `/webhook/openreply-ai`, no la de `webhook-test`).
 3. Pégala en el bloque de IA del lienzo de OpenReply.
 
@@ -35,7 +38,7 @@ Así el secreto no está en el archivo ni en una variable de entorno. No hace fa
 
 - Con el flujo activo, lanza una ejecución real desde OpenReply (una campaña de prueba desde otra cuenta de Instagram) y mira *Executions* en n8n.
 - Una petición sin firma, con firma incorrecta o de hace más de 5 minutos debe responder **401** y no aparecer en el panel de uso de OpenAI.
-- Si algo falla, OpenReply lo trata como rama «error».
+- Si algo falla, OpenReply lo trata como rama «error» (ver «Errores» abajo).
 
 ## 6. Cambiar modelos y precios
 
@@ -51,5 +54,14 @@ Además del tope de OpenReply, pon uno en OpenAI: en el panel de OpenAI, tu proy
 
 - La firma es `sha256=<hex>` de `HMAC-SHA256(secreto, "<timestamp>.<cuerpo>")` con la marca de tiempo en segundos (`X-OpenReply-Timestamp`), igual que `lib/flows/notify.ts`.
 - El cuerpo se firma tal cual llegó (opción *Raw Body* del Webhook), pero el nodo Crypto lo recibe como texto UTF-8. Con JSON válido es idéntico byte a byte; si llegase algo que no es UTF-8 válido, la firma no coincidiría y se rechaza (falla seguro).
-- Si OpenAI falla o tarda más de 15 s, el flujo termina en error y OpenReply sale por «error».
-- Si el modelo da una rama que no existe, el flujo devuelve `branch: null`; en modo decidir OpenReply lo trata como error.
+- Probada contra n8n 2.35.7 real (con un OpenAI simulado en local; el OpenAI de verdad no se ha llamado nunca).
+
+## Errores
+
+Todo lo que OpenReply no puede usar sale como **HTTP 502** con `{"error": "<motivo>", "usage": {"costUsd": …}}` (el coste solo es > 0 si OpenAI llegó a contestar). Nunca se devuelve un 200 vacío ni un `branch: null` disfrazado:
+
+- OpenAI da error (500, clave mala…) o tarda más de 15 s → 502 a los ~15 s como máximo (OpenReply espera 20 s).
+- El modelo se niega, no contesta un objeto JSON, da una rama que no existe, o en modo redactar no da ni rama ni mensaje → 502.
+- `branch: null` con `message` solo sale en modo redactar y significa «envía el mensaje y sigue hablando».
+- `pide_recurso` es una rama válida además de las del bloque.
+- Un cuerpo que ni siquiera es JSON lo rechaza el propio n8n con 422 antes de llegar al flujo (no llama a OpenAI; la respuesta de n8n incluye un `stacktrace`, no secretos).
