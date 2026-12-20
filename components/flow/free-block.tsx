@@ -162,7 +162,7 @@ export default function FreeBlock({ data }: { data: BlockNodeData }) {
         </div>
       )}
 
-      {data.caption && <p className="mt-2 text-xs text-muted">{data.caption}</p>}
+      {data.caption && <p className="mt-2 line-clamp-3 text-xs text-muted">{data.caption}</p>}
 
       {((data.links?.length ?? 0) > 0 || (data.buttons?.length ?? 0) > 0) && (
         <div className="mt-2 flex flex-wrap gap-1.5">

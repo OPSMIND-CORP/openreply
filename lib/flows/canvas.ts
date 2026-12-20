@@ -171,6 +171,12 @@ export function portsOf(node: FlowNode): PortInfo[] {
         ...node.data.rules.map((r, i) => ({ id: `rule${i}`, label: ruleLabel(r), inline: true })),
         { id: "else", label: "Otherwise" },
       ];
+    case "ai":
+      return [
+        ...node.data.branches.map((b) => ({ id: b, label: b, inline: true })),
+        { id: "error", label: "Error" },
+        { id: "noReply", label: "No reply" },
+      ];
     default:
       return [{ id: "next", label: "Then" }];
   }
@@ -316,8 +322,11 @@ function describe(node: FlowNode, extras: CanvasExtras): Described {
       };
     case "ai":
       return {
-        title: "AI",
+        title: "AI (n8n)",
         summary: clip(node.data.instructions),
+        caption: `${node.data.mode === "write" ? "Writes the reply and picks a branch" : "Picks a branch"}: ${
+          clip(node.data.instructions) || "no instructions yet"
+        }`,
         variant: "card",
       };
   }

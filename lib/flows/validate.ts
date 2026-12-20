@@ -141,7 +141,9 @@ export function validateForPublish(g: FlowGraph): PublishResult {
 
     if (node.type === "ai") {
       const { webhookUrl, instructions, branches, timeoutMinutes, maxTurns, maxChars } = node.data;
-      if (!webhookUrl.trim() || !webhookUrl.startsWith("https://")) {
+      if (!webhookUrl.trim()) {
+        add(id, "Paste the n8n webhook URL (the Production URL of your workflow) before publishing");
+      } else if (!webhookUrl.startsWith("https://")) {
         add(id, "The n8n webhook URL must start with https://");
       }
       if (!instructions.trim()) add(id, "The instructions can't be empty");

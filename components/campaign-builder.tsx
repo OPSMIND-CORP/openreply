@@ -739,7 +739,11 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
             });
       if (!res.success) {
         return setError(
-          res.errors?.length ? `The server found ${res.errors.length} problem(s) in the flow.` : res.error ?? "Could not save"
+          res.errors?.length === 1 && res.errors[0].message
+            ? res.errors[0].message
+            : res.errors?.length
+              ? `The server found ${res.errors.length} problem(s) in the flow.`
+              : res.error ?? "Could not save"
         );
       }
       if (kind === "publish") {

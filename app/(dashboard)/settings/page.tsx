@@ -156,6 +156,216 @@ function NotifySection() {
   );
 }
 
+function AiSection() {
+  const [loaded, setLoaded] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [cap, setCap] = useState("");
+  const [maxCalls, setMaxCalls] = useState("");
+  const [hasSecret, setHasSecret] = useState(false);
+  const [newSecret, setNewSecret] = useState<string | null>(null);
+  const [usage, setUsage] = useState<{ month: string; spentUsd: number; calls: number } | null>(null);
+  const [canManage, setCanManage] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
+  function apply(d: {
+    capUsd: number;
+    maxCalls: number;
+    hasSecret: boolean;
+    month: string;
+    spentUsd: number;
+    calls: number;
+    canManage: boolean;
+  }, keepInputs = false) {
+    if (!keepInputs) {
+      setCap(String(d.capUsd));
+      setMaxCalls(String(d.maxCalls));
+    }
+    setHasSecret(d.hasSecret);
+    setUsage({ month: d.month, spentUsd: d.spentUsd, calls: d.calls });
+    setCanManage(d.canManage);
+  }
+
+  useEffect(() => {
+    fetch("/api/workspace/ai")
+      .then((r) => r.json())
+      .then((p) => {
+        if (p.success) apply(p.data);
+        else setLoadFailed(true);
+      })
+      .catch(() => setLoadFailed(true))
+      .finally(() => setLoaded(true));
+  }, []);
+
+  async function save(body: { capUsd?: number; maxCalls?: number; rotateSecret?: boolean }) {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const res = await fetch("/api/workspace/ai", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const p = await res.json();
+      if (p.success) {
+        // Rotating the secret must not throw away limits typed but not saved yet.
+        apply(p.data, Boolean(body.rotateSecret));
+        setNewSecret(p.data.newSecret ?? null);
+        setMessage({ ok: true, text: body.rotateSecret ? "Secret generated" : "Saved" });
+      } else {
+        setMessage({ ok: false, text: p.error ?? "Could not save" });
+      }
+    } catch {
+      setMessage({ ok: false, text: "Could not save" });
+    }
+    setBusy(false);
+  }
+
+  function saveLimits() {
+    const capUsd = Number(cap);
+    const calls = Number(maxCalls);
+    if (cap.trim() === "" || maxCalls.trim() === "" || !Number.isFinite(capUsd) || !Number.isFinite(calls)) {
+      return setMessage({ ok: false, text: "Enter a number in both fields" });
+    }
+    void save({ capUsd, maxCalls: calls });
+  }
+
+  function rotate() {
+    if (
+      hasSecret &&
+      !confirm("Rotate the signing secret? The n8n workflow stops working until you paste the new one there.")
+    ) {
+      return;
+    }
+    void save({ rotateSecret: true });
+  }
+
+  if (!loaded) return null;
+
+  const input =
+    "w-full rounded border border-border bg-surface px-4 py-2 text-sm text-foreground outline-none transition-colors focus:border-accent/40 disabled:opacity-60";
+
+  return (
+    <section className="panel rounded p-4 sm:p-6">
+      <h2 className="text-base font-semibold mb-2">AI blocks (n8n)</h2>
+      <p className="mb-6 text-xs text-muted">
+        AI blocks call your n8n workflow. Each request is signed with the secret below so n8n can reject anything
+        else. When this month&apos;s spend or number of calls reaches its limit, AI blocks stop calling n8n and the
+        conversation leaves through their Error output.
+      </p>
+      {loadFailed && <p className="text-sm text-error">Could not load the AI settings. Reload the page to try again.</p>}
+      <div className={`space-y-4 ${loadFailed ? "hidden" : ""}`}>
+        {usage && (
+          <div className="rounded border border-border bg-surface/70 p-3 text-sm">
+            <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+              This month ({usage.month})
+            </p>
+            <p className="mt-1 text-foreground">
+              ${usage.spentUsd.toFixed(2)} spent, {usage.calls.toLocaleString("en-US")} calls
+            </p>
+          </div>
+        )}
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-1">
+            <label className="block text-sm font-medium text-foreground" htmlFor="ai-cap">
+              AI monthly cap (USD)
+            </label>
+            <input
+              id="ai-cap"
+              type="number"
+              min={0}
+              max={10000}
+              step="0.01"
+              value={cap}
+              onChange={(e) => setCap(e.target.value)}
+              disabled={!canManage}
+              className={input}
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="block text-sm font-medium text-foreground" htmlFor="ai-calls">
+              AI max calls / month
+            </label>
+            <input
+              id="ai-calls"
+              type="number"
+              min={0}
+              max={1000000}
+              step="1"
+              value={maxCalls}
+              onChange={(e) => setMaxCalls(e.target.value)}
+              disabled={!canManage}
+              className={input}
+            />
+          </div>
+        </div>
+        <div className="space-y-1">
+          <p className="text-sm font-medium text-foreground">AI signing secret</p>
+          {newSecret ? (
+            <div className="space-y-2 rounded border border-accent/30 bg-accent/5 p-3">
+              <div className="flex items-center gap-2">
+                <code className="min-w-0 flex-1 break-all rounded border border-border bg-surface px-3 py-2 text-xs">
+                  {newSecret}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void navigator.clipboard?.writeText(newSecret)}
+                  className="rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:text-foreground"
+                >
+                  Copy
+                </button>
+              </div>
+              <p className="text-xs text-foreground">
+                Copy it now and paste it in n8n (the Crypto credential of the HMAC node). It is not shown again.
+              </p>
+            </div>
+          ) : (
+            <p className="text-xs text-muted">
+              {hasSecret
+                ? "A secret is set. For safety it is never shown again."
+                : "No secret yet. Generate one before publishing a flow with an AI block."}
+            </p>
+          )}
+          {canManage && (
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={rotate}
+                disabled={busy}
+                className="rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:text-foreground disabled:opacity-50"
+              >
+                {hasSecret ? "Rotate secret" : "Generate secret"}
+              </button>
+              {hasSecret && (
+                <p className="mt-1 text-xs text-muted">
+                  Rotating invalidates the old one: update the secret in n8n too, or AI blocks will fail.
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+        {canManage ? (
+          <div className="flex items-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={saveLimits}
+              disabled={busy}
+              className="rounded bg-accent px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
+            >
+              {busy ? "Saving..." : "Save limits"}
+            </button>
+            {message && (
+              <span className={`text-sm ${message.ok ? "text-success" : "text-error"}`}>{message.text}</span>
+            )}
+          </div>
+        ) : (
+          <p className="text-xs text-muted">Only owners and admins can change these settings.</p>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export default function SettingsPage() {
   const [data, setData] = useState<SettingsData | null>(null);
   const [membersData, setMembersData] = useState<WorkspaceMembersData | null>(
@@ -432,6 +642,8 @@ export default function SettingsPage() {
       </section>
 
       <NotifySection />
+
+      <AiSection />
 
       <section className="panel rounded p-4 sm:p-6">
         <h2 className="text-base font-semibold mb-6">Usage</h2>

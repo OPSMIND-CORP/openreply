@@ -11,7 +11,14 @@ export type AddableKind =
   | "notify"
   | "setResult"
   | "wait"
+  | "ai"
   | "end";
+
+/** What moved when a block's indexed or named outputs changed, so the arrows follow. */
+export type OutShift =
+  | { prefix: "choice" | "rule"; removedIndex: number }
+  /** Named outputs that were renamed (AI branches): old name to new name. */
+  | { renamed: Record<string, string> };
 
 /** A new block with example text the owner can edit. */
 export function newNode(kind: AddableKind): FlowNode {
@@ -53,6 +60,19 @@ function fresh(kind: AddableKind): unknown {
       return { type: "setResult", data: { result: "viable" }, out: {} };
     case "wait":
       return { type: "wait", data: { minutes: 10 }, out: {} };
+    case "ai":
+      return {
+        type: "ai",
+        data: {
+          webhookUrl: "",
+          mode: "decide",
+          instructions:
+            "Descubre el sector de la persona y su situación con una pregunta cada vez. Elige viable si es un negocio con clientes y necesita ayuda; elige no_viable si no encaja.",
+          branches: ["viable", "no_viable"],
+          timeoutMinutes: 60,
+        },
+        out: {},
+      };
     case "end":
       return { type: "end", data: {}, out: {} };
   }
@@ -117,10 +137,15 @@ export function updateNode(
   g: FlowGraph,
   id: string,
   node: FlowNode,
-  shift?: { prefix: "choice" | "rule"; removedIndex: number }
+  shift?: OutShift
 ): FlowGraph {
   let out = node.out as Record<string, string>;
-  if (shift) {
+  if (shift && "renamed" in shift) {
+    out = {};
+    for (const [port, target] of Object.entries(node.out as Record<string, string>)) {
+      out[shift.renamed[port] ?? port] = target;
+    }
+  } else if (shift) {
     const re = new RegExp(`^${shift.prefix}(\\d+)$`);
     out = {};
     for (const [port, target] of Object.entries(node.out as Record<string, string>)) {
@@ -135,4 +160,23 @@ export function updateNode(
   }
   const next = normalizeOut({ ...node, out } as FlowNode);
   return { ...g, nodes: { ...g.nodes, [id]: next } };
+}
+
+/** Branch names the AI block cannot use: they are its own exits. */
+export const RESERVED_BRANCHES: ReadonlySet<string> = new Set(["error", "noReply", "pide_recurso"]);
+
+/**
+ * Turns what the owner types into a branch name (`[a-z_]+`): "No viable" becomes
+ * `no_viable`. A trailing underscore is kept so typing a space does not lose it.
+ */
+export function normalizeBranchName(raw: string): string {
+  return raw
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_")
+    .replace(/[^a-z_]/g, "")
+    .replace(/_+/g, "_")
+    .replace(/^_/, "")
+    .slice(0, 30);
 }

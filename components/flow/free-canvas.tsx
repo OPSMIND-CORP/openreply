@@ -23,7 +23,7 @@ import BlockNode, { type BlockNodeData } from "./block-node";
 
 export type PaletteKind = Extract<
   BlockKind,
-  "message" | "question" | "condition" | "resource" | "booking" | "notify" | "setResult" | "wait" | "end"
+  "message" | "question" | "condition" | "resource" | "booking" | "notify" | "setResult" | "wait" | "ai" | "end"
 >;
 
 const PALETTE: { kind: PaletteKind; label: string }[] = [
@@ -35,6 +35,7 @@ const PALETTE: { kind: PaletteKind; label: string }[] = [
   { kind: "notify", label: "Notify me" },
   { kind: "setResult", label: "Set result" },
   { kind: "wait", label: "Wait" },
+  { kind: "ai", label: "AI (n8n)" },
   { kind: "end", label: "End" },
 ];
 

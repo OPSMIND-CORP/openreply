@@ -13,11 +13,12 @@ import {
   CalendarCheck,
   BellRing,
   Tag,
+  Bot,
   type LucideIcon,
 } from "lucide-react";
 import type { BlockKind } from "@/lib/flows/canvas";
 
-export type Category = "trigger" | "message" | "condition" | "delay" | "resource" | "notify" | "end";
+export type Category = "trigger" | "message" | "condition" | "delay" | "resource" | "notify" | "ai" | "end";
 
 export const CATEGORY_LABEL: Record<Category, string> = {
   trigger: "Trigger",
@@ -26,6 +27,7 @@ export const CATEGORY_LABEL: Record<Category, string> = {
   delay: "Delay",
   resource: "Resource",
   notify: "Notify",
+  ai: "AI",
   end: "End",
 };
 
@@ -37,6 +39,7 @@ export const CATEGORY_TILE: Record<Category, string> = {
   delay: "bg-zinc-100 text-zinc-500",
   resource: "bg-green-50 text-[#16a34a]",
   notify: "bg-amber-50 text-amber-600",
+  ai: "bg-indigo-50 text-indigo-600",
   end: "bg-zinc-100 text-zinc-500",
 };
 
@@ -55,7 +58,7 @@ export const BLOCK_META: Record<BlockKind, { icon: LucideIcon; category: Categor
   booking: { icon: CalendarCheck, category: "resource" },
   notify: { icon: BellRing, category: "notify" },
   setResult: { icon: Tag, category: "condition" },
-  ai: { icon: GitBranch, category: "condition" },
+  ai: { icon: Bot, category: "ai" },
 };
 
 export function IconTile({ kind, size = 28 }: { kind: BlockKind; size?: number }) {

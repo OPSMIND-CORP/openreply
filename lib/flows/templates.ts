@@ -13,11 +13,40 @@ function triggerNode(data: TriggerData, next: string): FlowNode {
 
 const END: FlowNode = { type: "end", data: {}, out: {} };
 
+/**
+ * The AI block both templates use in place of the open qualification. The n8n
+ * URL stays empty on purpose: the template is a draft until the owner pastes it
+ * (publishing asks for it). The instructions are an example in Spanish to edit.
+ */
+function qualifyingAi(out: Record<string, string>): FlowNode {
+  return {
+    type: "ai",
+    data: {
+      webhookUrl: "",
+      mode: "write",
+      instructions: [
+        "Eres el asistente de Manuel en Instagram. Habla en español, cercano y breve.",
+        "Tu objetivo es averiguar el sector de la persona (a qué se dedica su negocio) y su situación (qué problema tiene ahora y qué le gustaría resolver).",
+        "Haz una sola pregunta cada vez, nunca varias a la vez, y adapta la siguiente a lo que te haya contestado.",
+        "Elige viable cuando tenga un negocio con clientes y un problema concreto que Manuel pueda ayudar a resolver.",
+        "Elige no_viable cuando no tenga negocio, solo sienta curiosidad o lo que busca no encaje con lo que hace Manuel.",
+        "Si aún no lo sabes, sigue preguntando; no elijas rama hasta estar razonablemente seguro.",
+        "Guarda en los campos sector y situacion lo que vayas averiguando.",
+      ].join("\n"),
+      branches: ["viable", "no_viable"],
+      maxTurns: 5,
+      timeoutMinutes: 120,
+    },
+    out,
+  };
+}
+
 export const FLOW_TEMPLATES: FlowTemplate[] = [
   {
     id: "resource-then-qualify",
     label: "Resource, then qualify",
-    description: "Send the promised resource first, then ask what they do and tell you about warm leads.",
+    description:
+      "Send the promised resource first, then an AI block finds out what they do and tells you about viable leads.",
     build: (trigger) => ({
       schema: 1,
       start: "trigger",
@@ -38,19 +67,10 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
           data: { text: "Here it is. Hope it helps!", label: "Get the guide", url: "https://example.com/guide" },
           out: { next: "ask" },
         },
-        ask: {
-          type: "question",
-          data: {
-            text: "By the way, what kind of business do you run?",
-            field: "business",
-            choices: [],
-            timeoutMinutes: 120,
-          },
-          out: { answer: "notify", noReply: "end" },
-        },
+        ask: qualifyingAi({ viable: "notify", no_viable: "end", error: "notify", noReply: "end" }),
         notify: {
           type: "notify",
-          data: { note: "Answered the qualifying question: take a look at their reply" },
+          data: { note: "Viable lead, or the AI could not decide: take a look at the conversation" },
           out: {},
         },
         end: END,
@@ -61,7 +81,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
     id: "qualify-then-call-or-resource",
     label: "Qualify, then call or resource",
     description:
-      "Ask first. Viable leads get the booking link and then the resource; everyone else just gets the resource.",
+      "An AI block asks first. Viable leads get the booking link and then the resource; everyone else, and any AI failure, just gets the resource.",
     build: (trigger) => ({
       schema: 1,
       start: "trigger",
@@ -77,16 +97,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
           },
           out: { choice0: "sector" },
         },
-        sector: {
-          type: "question",
-          data: {
-            text: "Which best describes you?",
-            field: "profile",
-            choices: [{ label: "Business owner" }, { label: "Freelancer" }, { label: "Just curious" }],
-            timeoutMinutes: 120,
-          },
-          out: { choice0: "call", choice1: "call", choice2: "no", other: "resource", noReply: "resource" },
-        },
+        sector: qualifyingAi({ viable: "call", no_viable: "resource", error: "resource", noReply: "resource" }),
         call: {
           type: "booking",
           data: {
@@ -97,7 +108,6 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
           },
           out: { next: "resource" },
         },
-        no: { type: "setResult", data: { result: "no_viable" }, out: { next: "resource" } },
         resource: {
           type: "resource",
           data: { text: "And here is the guide:", label: "Get the guide", url: "https://example.com/guide" },

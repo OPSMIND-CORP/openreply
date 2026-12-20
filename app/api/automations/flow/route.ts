@@ -136,6 +136,31 @@ export async function PUT(request: NextRequest) {
     );
   }
 
+  // AI blocks sign every call with the workspace secret; without it each one would
+  // take its Error exit, so ask for it now instead of failing in conversations.
+  const firstAi = Object.entries(loose.nodes).find(([, n]) => n.type === "ai");
+  if (firstAi) {
+    const ws = await prisma.workspace.findUnique({
+      where: { id: ctx.workspaceId },
+      select: { aiSecret: true },
+    });
+    if (!ws?.aiSecret) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Generate the AI signing secret in Settings before publishing a flow with an AI block",
+          errors: [
+            {
+              nodeId: firstAi[0],
+              message: "Generate the AI signing secret in Settings (AI blocks) and paste it in n8n before publishing",
+            },
+          ],
+        },
+        { status: 422 }
+      );
+    }
+  }
+
   let graph: FlowGraph;
   try {
     graph = parseFlowGraph(loose);
