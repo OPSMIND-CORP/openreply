@@ -642,7 +642,7 @@ async function applyEvent(
 }
 
 /** How long an AI block waits for the person to finish: people write in several short messages. */
-const AI_REPLY_QUIET_MS = 8_000;
+const AI_REPLY_QUIET_MS = 15_000;
 
 /**
  * A reply to an AI block is skipped when the person has written again since: the
