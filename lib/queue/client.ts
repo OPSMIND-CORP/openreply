@@ -78,7 +78,7 @@ export interface ProcessMessageJob {
 // One step of a flow run (conversation engine). Dates travel as ISO strings.
 export type FlowStepEventJob =
   | { kind: "start" }
-  | { kind: "reply"; text: string; quickReplyIndex?: number; nodeId?: string; at: string }
+  | { kind: "reply"; text: string; quickReplyIndex?: number; nodeId?: string; mid?: string; at: string }
   | { kind: "tap"; choiceIndex: number; nodeId: string; at: string }
   | { kind: "timer"; nodeId: string; token: number }
   | { kind: "resourceRequest"; at: string }
@@ -87,11 +87,14 @@ export type FlowStepEventJob =
 export interface FlowStepJob {
   runId: string;
   event: FlowStepEventJob;
+  // Times this step was put back because the run (or the AI slots) was busy.
+  deferrals?: number;
 }
 
 // Rescue: ~23 h after the person's last message, deliver the promised resource.
 export interface FlowRescueJob {
   runId: string;
+  deferrals?: number;
 }
 
 // A message the connected account sent (an echo): Manuel writing by hand, or ours.

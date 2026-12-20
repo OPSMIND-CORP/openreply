@@ -1,5 +1,6 @@
 import type { FlowGraph, FlowNode, NodeId } from "./graph";
 import { DEFAULT_FOLLOW_PROMPT } from "./walk";
+import type { AiDecision } from "./ai";
 
 export type RunState = {
   id: string;
@@ -12,12 +13,14 @@ export type RunState = {
   resourceSentAt: Date | null;
   vars: Record<string, string>;
   stepCount: number;
+  /** AI calls made in the AI block the run is in; reset to 0 on entering one. */
+  aiTurns: number;
   result: "viable" | "no_viable" | null;
 };
 
 export type EngineEvent =
   | { kind: "start" } // after the private reply, from the node after the first message
-  | { kind: "reply"; text: string; quickReplyIndex?: number; nodeId?: string; at: Date }
+  | { kind: "reply"; text: string; quickReplyIndex?: number; nodeId?: string; mid?: string; at: Date }
   | { kind: "tap"; choiceIndex: number; nodeId: string; at: Date }
   /** token = stepCount when the wait was entered; any progress makes it stale. */
   | { kind: "timer"; nodeId: string; token: number }
@@ -36,6 +39,19 @@ export type OutboundMessage =
   /** Phase-1 "links" block: the runtime resolves the campaign's tracked links. */
   | { kind: "legacyLinks"; text: string; linkButtonLabel: string | null };
 
+/** What the engine knows when an AI block calls out; the runtime adds campaign, lead and conversation. */
+export type AiTurnInput = {
+  mode: "decide" | "write";
+  instructions: string;
+  branches: string[];
+  maxChars: number;
+  vars: Record<string, string>;
+  /** The inbound message that triggered this turn; absent when the block was just entered. */
+  trigger?: { text: string; mid?: string };
+};
+
+export const AI_DEFAULT_MAX_TURNS = 4;
+
 export type EngineEffects = {
   /**
    * `attempt` = run.stepCount for that node, so a retried step never sends twice.
@@ -51,6 +67,13 @@ export type EngineEffects = {
   notifyManuel(note: string): Promise<void>;
   markNeedsManuel(reason: string): Promise<void>;
   followsAccount(): Promise<boolean | null>;
+  /**
+   * One call to the AI webhook, already checked against the output rules. Never
+   * throws for a bad answer (that is an "error" decision); it throws only to end
+   * the step quietly (the run was taken over) or to be retried. `attempt` is the
+   * run's stepCount for this turn, so a retried step reuses its first answer.
+   */
+  callAi(nodeId: string, attempt: number, input: AiTurnInput): Promise<AiDecision>;
   now(): Date;
 };
 
@@ -107,6 +130,7 @@ export async function advance(
   }
 
   let target: NodeId | undefined;
+  let aiReply: { text: string; mid?: string } | undefined;
 
   if (ev.kind === "start") {
     if (s.status !== "ACTIVE") return s;
@@ -118,7 +142,7 @@ export async function advance(
 
     if (ev.kind === "timer") {
       if (ev.nodeId !== s.nodeId || ev.token !== s.stepCount) return s;
-      if (node.type === "question" && s.waitingFor === "reply") {
+      if ((node.type === "question" || node.type === "ai") && s.waitingFor === "reply") {
         s.waitingFor = null;
         s.waitUntil = null;
         target = port(node, "noReply");
@@ -154,7 +178,14 @@ export async function advance(
       // reply
       if (s.waitingFor !== "reply" && s.waitingFor !== "tap") return s;
       if (ev.nodeId !== undefined && ev.nodeId !== s.nodeId) return s;
-      if (node.type === "question" && s.waitingFor === "reply") {
+      if (node.type === "ai" && s.waitingFor === "reply") {
+        // Another turn of the conversation: the block's turn counter carries on.
+        s.lastInboundAt = ev.at;
+        s.waitingFor = null;
+        s.waitUntil = null;
+        target = s.nodeId;
+        aiReply = { text: ev.text, mid: ev.mid };
+      } else if (node.type === "question" && s.waitingFor === "reply") {
         s.lastInboundAt = ev.at;
         const choices = node.data.choices;
         let idx = -1;
@@ -192,7 +223,7 @@ export async function advance(
   }
 
   s.status = "ACTIVE";
-  return run_(g, s, target, fx);
+  return run_(g, s, target, fx, aiReply);
 }
 
 function finish(s: RunState, status: RunState["status"]): RunState {
@@ -235,7 +266,9 @@ async function run_(
   g: FlowGraph,
   s: RunState,
   start: NodeId,
-  fx: EngineEffects
+  fx: EngineEffects,
+  /** Set when `start` is an AI block the person just replied to (not a fresh entry). */
+  aiReply?: { text: string; mid?: string }
 ): Promise<RunState> {
   let id: NodeId = start;
   for (let steps = 0; ; steps++) {
@@ -361,10 +394,12 @@ async function run_(
         }
         nextId = port(node, "next");
         break;
-      case "ai":
-        // Until the AI client exists (phase 3b, task 2) the block takes its error output.
-        nextId = port(node, "error");
+      case "ai": {
+        const turn = await aiTurn(g, s, id, node, fx, steps === 0 ? aiReply : undefined, sendAndCheck);
+        if ("state" in turn) return turn.state;
+        nextId = turn.next;
         break;
+      }
       case "end":
         return finish(s, "DONE");
     }
@@ -372,6 +407,69 @@ async function run_(
     if (!nextId) return finish(s, "DONE");
     id = nextId;
   }
+}
+
+/**
+ * One turn of an AI block: call n8n, then act on the checked answer. Returns the
+ * state to stop at (waiting, or a failed send), or the block to go to next.
+ */
+async function aiTurn(
+  g: FlowGraph,
+  s: RunState,
+  id: NodeId,
+  node: Extract<FlowNode, { type: "ai" }>,
+  fx: EngineEffects,
+  reply: { text: string; mid?: string } | undefined,
+  sendAndCheck: (m: OutboundMessage) => Promise<RunState | null>
+): Promise<{ state: RunState } | { next: NodeId | undefined }> {
+  const d = node.data;
+  if (!reply) s.aiTurns = 0;
+  if (s.aiTurns >= (d.maxTurns ?? AI_DEFAULT_MAX_TURNS)) return { next: port(node, "noReply") };
+  s.aiTurns++;
+
+  const decision = await fx.callAi(id, s.stepCount, {
+    mode: d.mode,
+    instructions: d.instructions,
+    branches: d.branches,
+    maxChars: d.maxChars ?? 400,
+    vars: { ...s.vars },
+    ...(reply ? { trigger: reply } : {}),
+  });
+  if (decision.kind === "error") return { next: port(node, "error") };
+
+  // Decide mode never talks, whatever the answer says.
+  const message = d.mode === "write" ? decision.message : null;
+  if (message) {
+    const bad = await sendAndCheck({ kind: "text", text: message });
+    if (bad) return { state: bad };
+  }
+  if (Object.keys(decision.fields).length) {
+    Object.assign(s.vars, decision.fields);
+    await fx.setLeadFields(decision.fields);
+  }
+
+  if (decision.kind === "branch") {
+    if (decision.branch === "viable" || decision.branch === "no_viable") s.result = decision.branch;
+    return { next: port(node, decision.branch) ?? port(node, "error") };
+  }
+
+  if (decision.kind === "resourceRequest") {
+    const resId = g.promisedResourceNodeId;
+    const res = resId ? g.nodes[resId] : undefined;
+    if (resId && res && res.type === "resource" && !s.resourceSentAt) {
+      const sent = await fx.send(resourceMessage(res), resId, s.stepCount);
+      if (sent !== "sent") return { state: sendFailed(s, sent) };
+      s.resourceSentAt = fx.now();
+    }
+  }
+
+  // "reply" and "resourceRequest": wait for the person, with the block's timer.
+  if (d.timeoutMinutes > 0) {
+    const ms = d.timeoutMinutes * 60_000;
+    await fx.schedule({ kind: "timer", nodeId: id, token: s.stepCount }, ms);
+    s.waitUntil = new Date(fx.now().getTime() + ms);
+  }
+  return { state: wait(s, id, "reply") };
 }
 
 async function ruleMatches(
@@ -402,7 +500,7 @@ async function resume(g: FlowGraph, s: RunState, fx: EngineEffects): Promise<Run
     return run_(g, { ...s, status: "ACTIVE" }, s.nodeId, fx);
   }
   const kind =
-    node.type === "question"
+    node.type === "question" || node.type === "ai"
       ? "reply"
       : node.type === "wait"
         ? "timer"

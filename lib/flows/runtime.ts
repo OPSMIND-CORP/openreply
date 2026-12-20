@@ -38,6 +38,17 @@ import { loadFlowVersion, type LoadedFlow } from "./store";
 import type { FlowGraph, FlowNode } from "./graph";
 import { upsertLead } from "./leads";
 import { sendNotification } from "./notify";
+import { callN8n, type AiDecision } from "./ai";
+import {
+  acquireRunLock,
+  buildAiRequest,
+  graphHasAi,
+  readAiDecision,
+  releaseAiSlot,
+  releaseRunLock,
+  takeAiSlot,
+  writeAiDecision,
+} from "./ai-run";
 import { legacyTrackedLinks } from "./links";
 import { DEFAULT_FOLLOW_PROMPT } from "./walk";
 
@@ -132,6 +143,7 @@ function rowToState(row: RunRow): RunState {
     resourceSentAt: row.resourceSentAt,
     vars,
     stepCount: row.stepCount,
+    aiTurns: row.aiTurns ?? 0,
     result: (row.result as RunState["result"]) ?? null,
   };
 }
@@ -154,6 +166,7 @@ function stateDiff(row: RunRow, s: RunState, graph: FlowGraph) {
     data.resourceSentAt = s.resourceSentAt;
   if (JSON.stringify(s.vars) !== JSON.stringify(rowToState(row).vars)) data.vars = s.vars;
   if (s.stepCount !== row.stepCount) data.stepCount = s.stepCount;
+  if (s.aiTurns !== (row.aiTurns ?? 0)) data.aiTurns = s.aiTurns;
   if (s.result !== (row.result ?? null)) data.result = s.result;
   if (s.status === "PAUSED" && row.status !== "PAUSED") {
     data.pausedReason = graph.nodes[s.nodeId]?.type === "notify" ? "notify" : "paused";
@@ -232,8 +245,75 @@ function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null)
     return username;
   };
 
+  const hasAi = graphHasAi(graph);
+  /**
+   * In a flow with AI blocks a step can outlive a 20 s call. Before anything is
+   * written, sent or scheduled, check Manuel (or a new campaign) did not take the
+   * run meanwhile: his takeover changes the status and bumps stepCount.
+   */
+  const stillMine = async () => {
+    if (!hasAi) return;
+    const live = await prisma.flowRun.findUnique({
+      where: { id: row.id },
+      select: { status: true, stepCount: true },
+    });
+    if (!live || live.status !== row.status || live.stepCount !== row.stepCount) {
+      throw new PausedError(`Run ${row.id} changed during the step`);
+    }
+  };
+
   return {
     now: () => new Date(),
+
+    async callAi(nodeId, attempt, input): Promise<AiDecision> {
+      const fail = async (reason: string, log: boolean): Promise<AiDecision> => {
+        if (log) {
+          try {
+            await prisma.operationalEvent.create({
+              data: {
+                workspaceId: row.workspaceId,
+                source: "SYSTEM",
+                level: "WARNING",
+                message: `AI block could not answer: ${reason}`.slice(0, 500),
+                payload: { runId: row.id, nodeId },
+              },
+            });
+          } catch {
+            // the log is a courtesy
+          }
+        }
+        return { kind: "error", reason, costUsd: 0 };
+      };
+      const node = graph.nodes[nodeId];
+      if (!node || node.type !== "ai") return fail("not_an_ai_block", false);
+
+      // A retry of this very turn: same answer, no second call, no second charge.
+      const kept = await readAiDecision(row.id, nodeId, attempt);
+      if (kept) {
+        await stillMine();
+        return kept;
+      }
+
+      const ws = await prisma.workspace.findUnique({
+        where: { id: row.workspaceId },
+        select: { aiSecret: true },
+      });
+      let secret: string | null = null;
+      try {
+        secret = ws?.aiSecret ? decryptToken(ws.aiSecret) : null;
+      } catch {
+        secret = null;
+      }
+      if (!secret) return fail("no_signing_secret", true);
+
+      const request = await buildAiRequest(row, nodeId, input);
+      await stillMine();
+      const decision = await callN8n(node.data.webhookUrl, secret, request, { maxChars: input.maxChars });
+      await writeAiDecision(row.id, nodeId, attempt, decision);
+      if (decision.kind === "error") await fail(decision.reason, true);
+      await stillMine();
+      return decision;
+    },
 
     async send(msg: OutboundMessage, nodeId: string, attempt: number) {
       // 24 h window: never DM outside it.
@@ -291,6 +371,7 @@ function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null)
     },
 
     async schedule(ev, delayMs) {
+      await stillMine();
       const token = ev.kind === "timer" ? ev.token : 0;
       await getDMQueue().add(
         FLOW_STEP_JOB_NAME,
@@ -303,10 +384,12 @@ function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null)
     },
 
     async setLeadFields(fields) {
+      await stillMine();
       await upsertLead({ ...leadBase, fields });
     },
 
     async notifyManuel(note) {
+      await stillMine();
       await upsertLead({ ...leadBase, needsManuel: true });
       await prisma.operationalEvent.create({
         data: {
@@ -358,6 +441,7 @@ function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null)
     },
 
     async markNeedsManuel(reason) {
+      await stillMine();
       await upsertLead({ ...leadBase, needsManuel: true });
       console.log(`[Flow] Run ${row.id} needs Manuel: ${reason}`);
     },
@@ -437,24 +521,74 @@ async function dispatch(
 
 // ─── flow-step handler ──────────────────────────────────────────────────────────
 
+/** Pause between tries when a run (or the AI slots) is busy, and how many tries before it is an error. */
+const DEFER_MS = 3_000;
+const MAX_DEFERRALS = 200;
+
 /**
  * Applies one event to a run. The state is saved with compare-and-set on
  * `stepCount`; if another step got there first the run is re-read and the
  * event retried once (the engine drops it if it no longer applies).
+ *
+ * A flow with AI blocks adds two things on top: only a few such steps run at a
+ * time in the process, and one step per run (a Redis lock). A step that can't
+ * start now is not lost: the caller puts the same job back on the queue.
  */
 export async function handleFlowStep(job: FlowStepJob): Promise<void> {
-  await applyEvent(job.runId, reviveEvent(job.event));
+  const res = await applyEvent(job.runId, reviveEvent(job.event));
+  if (res === "deferred") {
+    const n = (job.deferrals ?? 0) + 1;
+    if (n > MAX_DEFERRALS) throw new Error(`Run ${job.runId} stayed busy for too long`);
+    await getDMQueue().add(
+      FLOW_STEP_JOB_NAME,
+      { ...job, deferrals: n } satisfies FlowStepJob,
+      { delay: DEFER_MS + Math.floor(Math.random() * 1_000), jobId: `flowdefer_${job.runId}_${randomUUID()}` }
+    );
+  }
 }
 
 async function applyEvent(
   runId: string,
   ev: EngineEvent,
   opts: { rescue?: boolean } = {}
+): Promise<"deferred" | undefined> {
+  const row = await loadRunRow(runId);
+  if (!row) return;
+  const loaded = await loadFlowVersion(row.flowVersionId);
+  if (!loaded) {
+    console.error(`[Flow] Run ${row.id}: flow version ${row.flowVersionId} not found`);
+    return;
+  }
+  // Campaigns without AI blocks: exactly the old path, no lock, no extra reads.
+  if (!graphHasAi(loaded.graph)) {
+    await applyLoop(runId, ev, opts, { row, loaded });
+    return;
+  }
+  if (!takeAiSlot()) return "deferred";
+  try {
+    const token = await acquireRunLock(runId);
+    if (!token) return "deferred";
+    try {
+      await applyLoop(runId, ev, opts);
+    } finally {
+      await releaseRunLock(runId, token);
+    }
+  } finally {
+    releaseAiSlot();
+  }
+}
+
+async function applyLoop(
+  runId: string,
+  ev: EngineEvent,
+  opts: { rescue?: boolean },
+  first?: { row: RunRow; loaded: LoadedFlow }
 ): Promise<void> {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const row = await loadRunRow(runId);
+    const pre = attempt === 0 ? first : undefined;
+    const row = pre?.row ?? (await loadRunRow(runId));
     if (!row) return;
-    const loaded = await loadFlowVersion(row.flowVersionId);
+    const loaded = pre?.loaded ?? (await loadFlowVersion(row.flowVersionId));
     if (!loaded) {
       console.error(`[Flow] Run ${row.id}: flow version ${row.flowVersionId} not found`);
       return;
@@ -546,7 +680,16 @@ export async function handleFlowRescue(job: FlowRescueJob): Promise<void> {
   }
   const loaded = await loadFlowVersion(row.flowVersionId);
   if (!loaded?.graph.promisedResourceNodeId) return;
-  await applyEvent(job.runId, { kind: "resourceRequest", at: new Date() }, { rescue: true });
+  const res = await applyEvent(job.runId, { kind: "resourceRequest", at: new Date() }, { rescue: true });
+  if (res === "deferred") {
+    const n = (job.deferrals ?? 0) + 1;
+    if (n > MAX_DEFERRALS) throw new Error(`Run ${job.runId} stayed busy for too long`);
+    await getDMQueue().add(
+      FLOW_RESCUE_JOB_NAME,
+      { ...job, deferrals: n } satisfies FlowRescueJob,
+      { delay: DEFER_MS, jobId: `flowrescuedefer_${job.runId}_${randomUUID()}` }
+    );
+  }
 }
 
 // ─── Manuel writes by hand ──────────────────────────────────────────────────────
@@ -992,6 +1135,7 @@ export async function routeInboundToRun(event: {
       {
         kind: "reply",
         text: event.text,
+        mid: event.messageId,
         ...(quickReplyIndex !== undefined ? { quickReplyIndex } : {}),
         nodeId: run.currentNodeId,
         at,

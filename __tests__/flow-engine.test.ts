@@ -1,8 +1,10 @@
 import { describe, it, expect } from "vitest";
 import type { FlowGraph, FlowNode } from "@/lib/flows/graph";
+import type { AiDecision } from "@/lib/flows/ai";
 import {
   advance,
   MAX_STEPS_PER_ADVANCE,
+  type AiTurnInput,
   type EngineEffects,
   type EngineEvent,
   type OutboundMessage,
@@ -12,7 +14,10 @@ import {
 const NOW = new Date("2026-12-20T12:00:00Z");
 const end: FlowNode = { type: "end", data: {}, out: {} };
 
-function fakeFx(opts: { sendResult?: "sent" | "windowClosed" | "failed" } = {}) {
+function fakeFx(
+  opts: { sendResult?: "sent" | "windowClosed" | "failed"; ai?: AiDecision[] } = {}
+) {
+  const aiCalls: { nodeId: string; attempt: number; input: AiTurnInput }[] = [];
   const sent: { msg: OutboundMessage; nodeId: string }[] = [];
   const scheduled: { ev: EngineEvent; ms: number }[] = [];
   const notes: string[] = [];
@@ -36,9 +41,13 @@ function fakeFx(opts: { sendResult?: "sent" | "windowClosed" | "failed" } = {}) 
     async followsAccount() {
       return true;
     },
+    async callAi(nodeId, attempt, input) {
+      aiCalls.push({ nodeId, attempt, input });
+      return opts.ai?.shift() ?? { kind: "error", reason: "no scripted answer", costUsd: 0 };
+    },
     now: () => NOW,
   };
-  return { fx, sent, scheduled, notes, fields };
+  return { fx, sent, scheduled, notes, fields, aiCalls };
 }
 
 function run(over: Partial<RunState> = {}): RunState {
@@ -52,6 +61,7 @@ function run(over: Partial<RunState> = {}): RunState {
     waitUntil: null,
     vars: {},
     stepCount: 0,
+    aiTurns: 0,
     result: null,
     ...over,
   };
@@ -317,5 +327,181 @@ describe("flow engine", () => {
     const out2 = await advance(qGraph(), late, { kind: "resume" }, f.fx);
     expect(f.sent.at(-1)?.nodeId).toBe("d");
     expect(out2.status).toBe("DONE");
+  });
+});
+
+// ─── AI block ───────────────────────────────────────────────────────────────────
+
+const aiNode = (over: Partial<Extract<FlowNode, { type: "ai" }>["data"]> = {}): FlowNode => ({
+  type: "ai",
+  data: {
+    webhookUrl: "https://n8n.test/hook",
+    mode: "write",
+    instructions: "Cualifica",
+    branches: ["viable", "no_viable"],
+    timeoutMinutes: 30,
+    ...over,
+  },
+  out: { viable: "v", no_viable: "nv", error: "err", noReply: "nr" },
+});
+
+function aiGraph(data: Parameters<typeof aiNode>[0] = {}): FlowGraph {
+  const mk = (t: string): FlowNode => ({ type: "text", data: { text: t }, out: { next: "end" } });
+  return {
+    schema: 1,
+    start: "ai",
+    promisedResourceNodeId: "res",
+    nodes: { ai: aiNode(data), v: mk("V"), nv: mk("NV"), err: mk("ERR"), nr: mk("NR"), res: resourceNode, end },
+  };
+}
+
+const dec = {
+  reply: (message: string, fields: Record<string, string> = {}): AiDecision => ({
+    kind: "reply",
+    message,
+    fields,
+    costUsd: 0.001,
+  }),
+  branch: (branch: string, message: string | null = null, fields: Record<string, string> = {}): AiDecision => ({
+    kind: "branch",
+    branch,
+    message,
+    fields,
+    costUsd: 0.001,
+  }),
+  resource: (message: string | null = null): AiDecision => ({
+    kind: "resourceRequest",
+    message,
+    fields: {},
+    costUsd: 0.001,
+  }),
+  error: (): AiDecision => ({ kind: "error", reason: "bad", costUsd: 0 }),
+};
+const texts = (f: { sent: { msg: OutboundMessage }[] }) =>
+  f.sent.map((s) => (s.msg as { text: string }).text);
+
+describe("flow engine: AI block", () => {
+  it("write: sends, waits for the reply with a timer, calls again with it and leaves by the branch", async () => {
+    const f = fakeFx({ ai: [dec.reply("¿Qué sector?"), dec.branch("viable", null, { sector: "reformas" })] });
+    const w = await advance(aiGraph(), run({ nodeId: "ai" }), { kind: "start" }, f.fx);
+    expect(texts(f)).toEqual(["¿Qué sector?"]);
+    expect(w.status).toBe("WAITING");
+    expect(w.waitingFor).toBe("reply");
+    expect(w.aiTurns).toBe(1);
+    expect(f.scheduled).toEqual([{ ev: { kind: "timer", nodeId: "ai", token: w.stepCount }, ms: 30 * 60_000 }]);
+
+    const out = await advance(aiGraph(), w, { kind: "reply", text: "reformas", nodeId: "ai", at: NOW }, f.fx);
+    expect(f.aiCalls[1].input.trigger).toEqual({ text: "reformas", mid: undefined });
+    // every turn is a new step: the send claim and the timer token stay unique
+    expect(f.aiCalls[1].attempt).toBeGreaterThan(f.aiCalls[0].attempt);
+    expect(out.stepCount).toBeGreaterThan(w.stepCount);
+    expect(out.vars.sector).toBe("reformas");
+    expect(f.fields).toContainEqual({ sector: "reformas" });
+    expect(out.result).toBe("viable");
+    expect(texts(f)).toEqual(["¿Qué sector?", "V"]);
+    expect(out.status).toBe("DONE");
+
+    // the timer of the first turn is stale once the reply was handled
+    const stale = await advance(aiGraph(), { ...w, stepCount: out.stepCount }, { kind: "timer", nodeId: "ai", token: w.stepCount }, f.fx);
+    expect(stale.status).toBe("WAITING");
+  });
+
+  it("a branch that comes with a valid message sends it first; no_viable also sets the result", async () => {
+    const f = fakeFx({ ai: [dec.branch("no_viable", "Gracias, lo verá Manuel")] });
+    const out = await advance(aiGraph(), run({ nodeId: "ai" }), { kind: "start" }, f.fx);
+    expect(texts(f)).toEqual(["Gracias, lo verá Manuel", "NV"]);
+    expect(out.result).toBe("no_viable");
+  });
+
+  it("an error answer sends nothing and leaves by error", async () => {
+    const f = fakeFx({ ai: [dec.error()] });
+    const out = await advance(aiGraph(), run({ nodeId: "ai" }), { kind: "start" }, f.fx);
+    expect(texts(f)).toEqual(["ERR"]);
+    expect(out.status).toBe("DONE");
+  });
+
+  it("decide mode never sends the model's message", async () => {
+    const f = fakeFx({ ai: [dec.branch("viable", "texto que no debe salir")] });
+    await advance(aiGraph({ mode: "decide" }), run({ nodeId: "ai" }), { kind: "start" }, f.fx);
+    expect(texts(f)).toEqual(["V"]);
+  });
+
+  it("the person asks for the resource while the AI is talking: gets it once and the conversation goes on", async () => {
+    const f = fakeFx({ ai: [dec.reply("¿Sector?"), dec.resource("Te la paso"), dec.reply("¿Y ahora?")] });
+    const w = await advance(aiGraph(), run({ nodeId: "ai" }), { kind: "start" }, f.fx);
+    // the engine path (keyword): resource goes out, still waiting in the AI block
+    const afterKeyword = await advance(aiGraph(), w, { kind: "resourceRequest", at: NOW }, f.fx);
+    expect(f.sent.map((s) => s.nodeId)).toEqual(["ai", "res"]);
+    expect(afterKeyword.status).toBe("WAITING");
+    expect(afterKeyword.nodeId).toBe("ai");
+    expect(afterKeyword.aiTurns).toBe(w.aiTurns);
+    // the model says pide_recurso afterwards: not sent a second time, still waiting
+    const out = await advance(aiGraph(), afterKeyword, { kind: "reply", text: "pásame la guía", nodeId: "ai", at: NOW }, f.fx);
+    expect(f.sent.filter((s) => s.nodeId === "res")).toHaveLength(1);
+    expect(out.status).toBe("WAITING");
+    expect(out.waitingFor).toBe("reply");
+    expect(out.nodeId).toBe("ai");
+    expect(f.scheduled.at(-1)?.ev).toEqual({ kind: "timer", nodeId: "ai", token: out.stepCount });
+  });
+
+  it("pide_recurso delivers the promised resource when it was not sent, and with none to deliver it still waits", async () => {
+    const f = fakeFx({ ai: [dec.resource()] });
+    const out = await advance(aiGraph(), run({ nodeId: "ai" }), { kind: "start" }, f.fx);
+    expect(f.sent.map((s) => s.nodeId)).toEqual(["res"]);
+    expect(out.resourceSentAt).toEqual(NOW);
+    expect(out.status).toBe("WAITING");
+
+    const g = aiGraph();
+    delete g.promisedResourceNodeId;
+    const f2 = fakeFx({ ai: [dec.resource()] });
+    const out2 = await advance(g, run({ nodeId: "ai" }), { kind: "start" }, f2.fx);
+    expect(f2.sent).toHaveLength(0);
+    expect(out2.status).toBe("WAITING");
+    expect(out2.waitingFor).toBe("reply");
+  });
+
+  it("turns exhausted: the next reply leaves by noReply without calling the AI again", async () => {
+    const g = aiGraph({ maxTurns: 2 });
+    const f = fakeFx({ ai: [dec.reply("uno"), dec.reply("dos")] });
+    let s = await advance(g, run({ nodeId: "ai" }), { kind: "start" }, f.fx);
+    s = await advance(g, s, { kind: "reply", text: "a", nodeId: "ai", at: NOW }, f.fx);
+    expect(s.aiTurns).toBe(2);
+    s = await advance(g, s, { kind: "reply", text: "b", nodeId: "ai", at: NOW }, f.fx);
+    expect(f.aiCalls).toHaveLength(2);
+    expect(texts(f)).toEqual(["uno", "dos", "NR"]);
+    expect(s.status).toBe("DONE");
+  });
+
+  it("no reply in time leaves by noReply; entering the block again resets the turns", async () => {
+    const f = fakeFx({ ai: [dec.reply("uno")] });
+    const w = await advance(aiGraph(), run({ nodeId: "ai", aiTurns: 3 }), { kind: "start" }, f.fx);
+    expect(w.aiTurns).toBe(1);
+    const out = await advance(aiGraph(), w, { kind: "timer", nodeId: "ai", token: w.stepCount }, f.fx);
+    expect(texts(f)).toEqual(["uno", "NR"]);
+    expect(out.status).toBe("DONE");
+  });
+
+  it("resume: a wait is re-armed like a question; paused before the first call it runs that call", async () => {
+    const f = fakeFx({ ai: [dec.reply("uno"), dec.reply("primera")] });
+    const w = await advance(aiGraph(), run({ nodeId: "ai" }), { kind: "start" }, f.fx);
+    f.scheduled.length = 0;
+    const out = await advance(aiGraph(), { ...w, status: "PAUSED" }, { kind: "resume" }, f.fx);
+    expect(out.status).toBe("WAITING");
+    expect(out.waitingFor).toBe("reply");
+    expect(f.aiCalls).toHaveLength(1);
+    expect(f.scheduled).toEqual([{ ev: { kind: "timer", nodeId: "ai", token: w.stepCount }, ms: 30 * 60_000 }]);
+
+    const f2 = fakeFx({ ai: [dec.reply("primera")] });
+    const out2 = await advance(aiGraph(), run({ nodeId: "ai", status: "PAUSED" }), { kind: "resume" }, f2.fx);
+    expect(f2.aiCalls).toHaveLength(1);
+    expect(texts(f2)).toEqual(["primera"]);
+    expect(out2.status).toBe("WAITING");
+  });
+
+  it("a paused run never calls the AI", async () => {
+    const f = fakeFx({ ai: [dec.reply("x")] });
+    const w = run({ nodeId: "ai", status: "PAUSED", waitingFor: "reply" });
+    await advance(aiGraph(), w, { kind: "reply", text: "hola", nodeId: "ai", at: NOW }, f.fx);
+    expect(f.aiCalls).toHaveLength(0);
   });
 });

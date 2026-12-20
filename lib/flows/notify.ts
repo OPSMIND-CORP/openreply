@@ -6,6 +6,8 @@ import { decryptToken } from "@/lib/meta/oauth";
 import { assertPublicHttpsUrl, isPrivateAddress, UnsafeUrlError } from "./ssrf";
 
 export const NOTIFY_TIMEOUT_MS = 10_000;
+/** Default cap on what a signed POST reads back (the notify webhook ignores the body). */
+const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024;
 export const SIGNATURE_HEADER = "X-OpenReply-Signature";
 export const TIMESTAMP_HEADER = "X-OpenReply-Timestamp";
 
@@ -29,18 +31,36 @@ export type NotifyPayload = {
   conversation: { direction: string; kind: string; text: string; at: string }[];
 };
 
+export type SignedPostResult = { status: number; text: string };
+
 /**
  * One POST over https. The address is validated again when the socket connects
  * (inside lookup), so a host that changes its DNS answer after the check can't
- * slip to an internal address. Redirects are not followed.
+ * slip to an internal address. Redirects are not followed (a 3xx is just a
+ * status). `timeoutMs` bounds the whole exchange, not only idle time, and the
+ * response is cut off, as an error, once it passes `maxBytes`.
  */
-function postJson(url: URL, body: string, signature: string, timestamp: string): Promise<number> {
+export function postSigned(
+  url: URL,
+  body: string,
+  signature: string,
+  timestamp: string,
+  opts: { timeoutMs?: number; maxBytes?: number } = {}
+): Promise<SignedPostResult> {
+  const timeoutMs = opts.timeoutMs ?? NOTIFY_TIMEOUT_MS;
+  const maxBytes = opts.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      fn();
+    };
     const req = request(
       url,
       {
         method: "POST",
-        timeout: NOTIFY_TIMEOUT_MS,
         headers: {
           "Content-Type": "application/json",
           "Content-Length": Buffer.byteLength(body),
@@ -63,14 +83,36 @@ function postJson(url: URL, body: string, signature: string, timestamp: string):
         },
       },
       (res) => {
-        res.resume();
-        resolve(res.statusCode ?? 0);
+        const chunks: Buffer[] = [];
+        let size = 0;
+        res.on("data", (c: Buffer) => {
+          size += c.length;
+          if (size > maxBytes) {
+            const err = new Error(`The response is larger than ${maxBytes} bytes`);
+            done(() => reject(err));
+            req.destroy();
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on("end", () =>
+          done(() => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }))
+        );
+        res.on("error", (e) => done(() => reject(e)));
       }
     );
-    req.on("timeout", () => req.destroy(new Error("Timed out after 10 s")));
-    req.on("error", reject);
+    const deadline = setTimeout(() => {
+      const err = new Error(`Timed out after ${Math.round(timeoutMs / 1000)} s`);
+      done(() => reject(err));
+      req.destroy();
+    }, timeoutMs);
+    req.on("error", (e) => done(() => reject(e)));
     req.end(body);
   });
+}
+
+async function postJson(url: URL, body: string, signature: string, timestamp: string): Promise<number> {
+  return (await postSigned(url, body, signature, timestamp, { timeoutMs: NOTIFY_TIMEOUT_MS })).status;
 }
 
 /**
@@ -81,6 +123,15 @@ export async function sendNotification(
   workspaceId: string,
   payload: NotifyPayload,
   deps: { post?: typeof postJson } = {}
+): Promise<void> {
+  await deliver(workspaceId, payload, { runId: payload.run.id }, deps);
+}
+
+async function deliver(
+  workspaceId: string,
+  payload: object,
+  logPayload: Record<string, string>,
+  deps: { post?: typeof postJson }
 ): Promise<void> {
   try {
     const ws = await prisma.workspace.findUnique({
@@ -102,7 +153,7 @@ export async function sendNotification(
           source: "SYSTEM",
           level: "WARNING",
           message: `Notify webhook failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 500),
-          payload: { runId: payload.run.id },
+          payload: logPayload,
         },
       });
     }
