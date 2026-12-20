@@ -36,6 +36,7 @@ import { validateForPublish, type PublishError } from "@/lib/flows/validate";
 import { addNode, connect, disconnect, removeNode, updateNode } from "@/lib/flows/edit";
 import { FLOW_TEMPLATES } from "@/lib/flows/templates";
 import { Unlock } from "lucide-react";
+import { useAudioLibrary } from "@/components/audio/audio-library";
 import { BLOCK_META, CATEGORY_LABEL, IconTile } from "@/components/flow/block-meta";
 import { readCache, writeCache } from "@/lib/client-cache";
 import {
@@ -244,14 +245,26 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
     };
   }, [unlocked, freeGraph, graph]);
 
+  // One audio library for the canvas cards and the side panel; only fetched once unlocked.
+  const audioLibrary = useAudioLibrary(unlocked);
+
   const flowErrors = useMemo(() => {
     if (!displayGraph) return { byNode: {} as Record<string, string[]>, all: [] as PublishError[] };
     const res = validateForPublish(displayGraph);
-    const all = res.ok ? [] : res.errors;
+    const all: PublishError[] = res.ok ? [] : [...res.errors];
+    // Audios deleted since the block was filled in: the server refuses them too, say it before.
+    if (audioLibrary.items) {
+      const have = new Set(audioLibrary.items.map((a) => a.id));
+      for (const [nodeId, node] of Object.entries(displayGraph.nodes)) {
+        if (node.type === "audio" && node.data.audioId && !have.has(node.data.audioId)) {
+          all.push({ nodeId, message: "This audio is no longer in your library. Choose another one before publishing" });
+        }
+      }
+    }
     const byNode: Record<string, string[]> = {};
     for (const e of all) if (e.nodeId) (byNode[e.nodeId] ??= []).push(e.message);
     return { byNode, all };
-  }, [displayGraph]);
+  }, [displayGraph, audioLibrary.items]);
 
   const applyTriggerToForm = useCallback((t: TriggerData) => {
     setTriggerScope(t.matchAnyPost ? "any" : t.pendingNextReel ? "next" : "specific");
@@ -316,8 +329,11 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
               ? "A specific reel"
               : "No reel chosen yet",
       dmTrigger: dmTriggerEnabled,
+      audios: audioLibrary.items
+        ? Object.fromEntries(audioLibrary.items.map((a) => [a.id, { name: a.name, durationSec: a.durationSec }]))
+        : null,
     }),
-    [linkButtonLabel, triggerScope, postId, dmTriggerEnabled]
+    [linkButtonLabel, triggerScope, postId, dmTriggerEnabled, audioLibrary.items]
   );
 
   const handleRemove = useCallback((nodeId: string) => {
@@ -1007,6 +1023,7 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
           onRemove={() => handleFreeRemove(selectedNodeId!)}
           campaignLinks={(trackedLinksForPanel ?? []).slice(0, 2).map((l) => ({ label: l.label ?? "Link", url: l.destinationUrl }))}
           errors={flowErrors.byNode[selectedNodeId!] ?? []}
+          audioLibrary={audioLibrary}
         />
       )
     ) : null;

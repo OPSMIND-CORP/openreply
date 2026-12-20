@@ -2,7 +2,8 @@
 
 import { useEffect } from "react";
 import { Handle, Position, useUpdateNodeInternals } from "@xyflow/react";
-import { AlertCircle, BellRing, ExternalLink, Globe, Star, Tag, X } from "lucide-react";
+import { AlertCircle, BellRing, ExternalLink, Globe, Star, Tag, TriangleAlert, X } from "lucide-react";
+import { formatDuration } from "@/components/audio/audio-library";
 import { BLOCK_META, CATEGORY_LABEL, IconTile } from "./block-meta";
 import type { BlockNodeData } from "./block-node";
 
@@ -158,6 +159,26 @@ export default function FreeBlock({ data }: { data: BlockNodeData }) {
             </p>
           ) : (
             <p className="rounded-2xl bg-zinc-50 px-3 py-2 text-[13px] italic text-muted">No message yet</p>
+          )}
+        </div>
+      )}
+
+      {data.audio && (
+        <div className="mt-3">
+          {data.audio.state === "ok" ? (
+            <p className="flex items-center justify-between gap-2 rounded-2xl rounded-tl-md bg-zinc-100 px-3 py-2 text-[13px] leading-[19px] text-zinc-800">
+              <span className="truncate font-medium">{data.audio.name}</span>
+              <span className="shrink-0 font-mono text-xs text-zinc-500">{formatDuration(data.audio.durationSec ?? 0)}</span>
+            </p>
+          ) : data.audio.state === "missing" ? (
+            <p className="flex items-start gap-1.5 rounded-lg bg-red-50 px-3 py-2 text-[13px] leading-[19px] text-red-700">
+              <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              This audio no longer exists. Choose another one.
+            </p>
+          ) : data.audio.state === "loading" ? (
+            <p className="rounded-2xl bg-zinc-50 px-3 py-2 text-[13px] italic text-muted">Loading the audio...</p>
+          ) : (
+            <p className="rounded-2xl bg-zinc-50 px-3 py-2 text-[13px] italic text-muted">No audio chosen yet. Select this block to pick one.</p>
           )}
         </div>
       )}

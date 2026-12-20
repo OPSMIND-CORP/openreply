@@ -51,6 +51,8 @@ export type CanvasNodeData = {
   tag?: string;
   /** One line under the bubble ("Saves to sector"). */
   caption?: string;
+  /** Audio block: which audio it sends, as far as the library says. */
+  audio?: { state: "none" | "loading" | "ok" | "missing"; name?: string; durationSec?: number };
   /** Free canvas only: the block's output ports. */
   ports?: PortInfo[];
   /** Free canvas only: publish errors for this block. */
@@ -65,6 +67,8 @@ export type CanvasExtras = {
   linkButtons?: string[];
   scopeLabel?: string;
   dmTrigger?: boolean;
+  /** The audio library by id (null while it loads), so audio blocks can show names. */
+  audios?: Record<string, { name: string; durationSec: number }> | null;
 };
 
 export const CARD_WIDTH = 300;
@@ -127,6 +131,7 @@ type Described = Pick<
   | "note"
   | "tag"
   | "caption"
+  | "audio"
 >;
 
 /** One output of a block. `inline` ports sit on their own pill in the card body. */
@@ -313,13 +318,23 @@ function describe(node: FlowNode, extras: CanvasExtras): Described {
         caption: node.data.setResult ? "Marks the lead as viable" : undefined,
         variant: "card",
       };
-    case "audio":
+    case "audio": {
+      const id = node.data.audioId;
+      const found = id ? extras.audios?.[id] : undefined;
+      const audio: CanvasNodeData["audio"] = !id
+        ? { state: "none" }
+        : extras.audios == null
+          ? { state: "loading" }
+          : found
+            ? { state: "ok", name: found.name, durationSec: found.durationSec }
+            : { state: "missing" };
       return {
         title: "Audio",
-        summary: node.data.audioId ? "Sends a voice note" : "No audio chosen yet",
-        caption: node.data.audioId ? undefined : "Choose an audio from your library",
+        summary: found ? found.name : id ? "Voice note" : "No audio chosen yet",
+        audio,
         variant: "card",
       };
+    }
     case "notify":
       return {
         title: "Notify me",

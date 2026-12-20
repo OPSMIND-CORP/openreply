@@ -5,6 +5,8 @@ import type { FlowNode } from "@/lib/flows/graph";
 import type { OutShift } from "@/lib/flows/edit";
 import { AddButton, Check, Field, INPUT, Line, RemoveRow, Text, Tokens } from "./free-fields";
 import AiPanel from "./ai-panel";
+import AudioPanel from "./audio-panel";
+import type { AudioLibrary } from "@/components/audio/audio-library";
 
 type Shift = OutShift;
 
@@ -18,6 +20,8 @@ export type FreePanelProps = {
   campaignLinks: { label: string; url: string }[];
   /** Errors for this block, from validateForPublish. */
   errors: string[];
+  /** The audio library, shared with the canvas so cards and panel agree. */
+  audioLibrary: AudioLibrary;
 };
 
 export default function FreePanel(p: FreePanelProps) {
@@ -382,6 +386,8 @@ export default function FreePanel(p: FreePanelProps) {
         );
       case "ai":
         return <AiPanel node={node} onChange={p.onChange} />;
+      case "audio":
+        return <AudioPanel node={node} library={p.audioLibrary} onChange={(n) => set(n)} />;
       case "text":
         return (
           <Field label="Message">

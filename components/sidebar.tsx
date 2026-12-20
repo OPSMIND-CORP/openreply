@@ -8,16 +8,28 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import {
+  Activity,
+  FileText,
+  Inbox,
+  LayoutDashboard,
+  Megaphone,
+  Mic,
+  Settings,
+  Users,
+  Eye,
+} from "lucide-react";
 
 const navItems = [
-  { label: "Dashboard", href: "/dashboard" },
-  { label: "Overview", href: "/overview" },
-  { label: "Inbox", href: "/inbox" },
-  { label: "Campaigns", href: "/campaigns" },
-  { label: "Leads", href: "/leads" },
-  { label: "DM Logs", href: "/logs" },
-  { label: "Settings", href: "/settings" },
-  { label: "Diagnostics", href: "/diagnostics" },
+  { label: "Dashboard", href: "/dashboard", icon: LayoutDashboard },
+  { label: "Overview", href: "/overview", icon: Eye },
+  { label: "Inbox", href: "/inbox", icon: Inbox },
+  { label: "Campaigns", href: "/campaigns", icon: Megaphone },
+  { label: "Leads", href: "/leads", icon: Users },
+  { label: "Audios", href: "/audios", icon: Mic },
+  { label: "DM Logs", href: "/logs", icon: FileText },
+  { label: "Settings", href: "/settings", icon: Settings },
+  { label: "Diagnostics", href: "/diagnostics", icon: Activity },
 ];
 
 interface SidebarProps {
@@ -73,7 +85,7 @@ export default function Sidebar({
                 onClick={onClose}
                 aria-current={isActive ? "page" : undefined}
                 className={`
-                  block px-3 py-2.5 rounded text-sm
+                  flex items-center gap-2.5 px-3 py-2.5 rounded text-sm
                   ${
                     isActive
                       ? "bg-surface-hover text-foreground font-medium"
@@ -81,6 +93,7 @@ export default function Sidebar({
                   }
                 `}
               >
+                <item.icon className="h-4 w-4 shrink-0" aria-hidden />
                 {item.label}
               </Link>
             );
