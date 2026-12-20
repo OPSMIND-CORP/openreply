@@ -8,6 +8,8 @@ const MAX_QUICK_REPLIES = 13;
 const MAX_BUTTONS = 3;
 const MAX_TITLE = 20;
 const MAX_TIMEOUT_MINUTES = 23 * 60;
+const MAX_AI_BRANCHES = 6;
+const RESERVED_AI_BRANCHES: ReadonlySet<string> = new Set(["error", "noReply", "pide_recurso"]);
 
 /** Blocks Meta accepts as the private reply to a comment (text or button template). */
 const FIRST_BLOCKS: ReadonlySet<FlowNode["type"]> = new Set([
@@ -21,6 +23,7 @@ const FIRST_BLOCKS: ReadonlySet<FlowNode["type"]> = new Set([
 /** Blocks after which the conversation stops until the person (or a timer) moves it. */
 function waits(node: FlowNode): boolean {
   if (node.type === "wait") return node.data.minutes > 0;
+  if (node.type === "ai") return node.data.mode === "write";
   if (node.type === "question" || node.type === "opening" || node.type === "followGate") return true;
   return node.type === "message" && node.data.choices.length > 0;
 }
@@ -41,6 +44,8 @@ function requiredPorts(node: FlowNode): string[] {
       ];
     case "condition":
       return [...node.data.rules.map((_, i) => `rule${i}`), "else"];
+    case "ai":
+      return [...node.data.branches, "error", "noReply"];
     case "end":
     case "notify":
       return [];
@@ -131,6 +136,33 @@ export function validateForPublish(g: FlowGraph): PublishResult {
       const m = node.data.minutes;
       if (!(m >= 1 && m <= MAX_TIMEOUT_MINUTES)) {
         add(id, "The wait must be between 1 and 1380 minutes (23 h)");
+      }
+    }
+
+    if (node.type === "ai") {
+      const { webhookUrl, instructions, branches, timeoutMinutes, maxTurns, maxChars } = node.data;
+      if (!webhookUrl.trim() || !webhookUrl.startsWith("https://")) {
+        add(id, "The n8n webhook URL must start with https://");
+      }
+      if (!instructions.trim()) add(id, "The instructions can't be empty");
+      if (branches.length < 1 || branches.length > MAX_AI_BRANCHES) {
+        add(id, `The AI block needs between 1 and ${MAX_AI_BRANCHES} branches`);
+      }
+      if (branches.some((b) => !/^[a-z_]+$/.test(b))) {
+        add(id, "Branch names can only use lowercase letters and underscores");
+      }
+      if (new Set(branches).size !== branches.length) add(id, "Branch names must be unique");
+      if (branches.some((b) => RESERVED_AI_BRANCHES.has(b))) {
+        add(id, 'Branch names can\'t be "error", "noReply" or "pide_recurso"');
+      }
+      if (!(timeoutMinutes >= 1 && timeoutMinutes <= MAX_TIMEOUT_MINUTES)) {
+        add(id, "The reply timeout must be between 1 and 1380 minutes (23 h)");
+      }
+      if (maxTurns !== undefined && !(Number.isInteger(maxTurns) && maxTurns >= 1 && maxTurns <= 10)) {
+        add(id, "The maximum number of turns must be between 1 and 10");
+      }
+      if (maxChars !== undefined && !(Number.isInteger(maxChars) && maxChars >= 1 && maxChars <= 1000)) {
+        add(id, "The maximum message length must be between 1 and 1000 characters");
       }
     }
 

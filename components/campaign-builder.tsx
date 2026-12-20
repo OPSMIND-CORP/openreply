@@ -90,6 +90,7 @@ const KIND_TITLE: Record<BlockKind, string> = {
   booking: "Booking",
   notify: "Notify me",
   setResult: "Set result",
+  ai: "AI (n8n)",
 };
 
 interface CampaignBuilderProps {

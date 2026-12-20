@@ -361,6 +361,10 @@ async function run_(
         }
         nextId = port(node, "next");
         break;
+      case "ai":
+        // Until the AI client exists (phase 3b, task 2) the block takes its error output.
+        nextId = port(node, "error");
+        break;
       case "end":
         return finish(s, "DONE");
     }

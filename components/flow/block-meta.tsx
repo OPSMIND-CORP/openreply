@@ -55,6 +55,7 @@ export const BLOCK_META: Record<BlockKind, { icon: LucideIcon; category: Categor
   booking: { icon: CalendarCheck, category: "resource" },
   notify: { icon: BellRing, category: "notify" },
   setResult: { icon: Tag, category: "condition" },
+  ai: { icon: GitBranch, category: "condition" },
 };
 
 export function IconTile({ kind, size = 28 }: { kind: BlockKind; size?: number }) {

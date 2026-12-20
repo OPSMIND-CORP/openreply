@@ -93,6 +93,20 @@ type NodeBody =
       type: "setResult";
       data: { result: "viable" | "no_viable" };
       out: { next: NodeId };
+    }
+  | {
+      type: "ai";
+      data: {
+        webhookUrl: string;
+        mode: "decide" | "write";
+        instructions: string;
+        branches: string[];
+        maxChars?: number;
+        maxTurns?: number;
+        timeoutMinutes: number;
+      };
+      // One output per branch, plus "error" and "noReply".
+      out: Record<string, NodeId>;
     };
 
 /** Every node can carry its place on the canvas. */
@@ -218,6 +232,19 @@ const nodeSchema = z.discriminatedUnion("type", [
     type: z.literal("setResult"),
     data: z.object({ result: z.enum(["viable", "no_viable"]) }),
     out: next,
+  }),
+  z.object({
+    type: z.literal("ai"),
+    data: z.object({
+      webhookUrl: z.string(),
+      mode: z.enum(["decide", "write"]),
+      instructions: z.string(),
+      branches: z.array(z.string()),
+      maxChars: z.number().optional(),
+      maxTurns: z.number().optional(),
+      timeoutMinutes: z.number(),
+    }),
+    out: ports,
   }),
 ]);
 

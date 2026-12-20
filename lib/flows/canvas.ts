@@ -15,7 +15,8 @@ export type BlockKind =
   | "resource"
   | "booking"
   | "notify"
-  | "setResult";
+  | "setResult"
+  | "ai";
 
 /** Blocks the user can add or remove. followUp = wait (if delay > 0) + text. */
 export type OptionalBlock = "opening" | "followGate" | "followUp";
@@ -93,6 +94,7 @@ const RANK: Record<BlockKind, number> = {
   booking: 3,
   notify: 3,
   setResult: 3,
+  ai: 3,
 };
 
 const OPTIONAL_RANK: Record<OptionalBlock, number> = {
@@ -310,6 +312,12 @@ function describe(node: FlowNode, extras: CanvasExtras): Described {
         title: "Set result",
         summary: node.data.result,
         tag: node.data.result === "viable" ? "Viable" : "Not viable",
+        variant: "card",
+      };
+    case "ai":
+      return {
+        title: "AI",
+        summary: clip(node.data.instructions),
         variant: "card",
       };
   }

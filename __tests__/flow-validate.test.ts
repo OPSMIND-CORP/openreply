@@ -227,4 +227,41 @@ describe("validateForPublish", () => {
       message: "This block can't be reached from the trigger",
     });
   });
+  it("an AI block must name valid branches and connect every output", () => {
+    const g = qualifyGraph();
+    g.nodes.sector = { ...g.nodes.sector, out: { answer: "ai", noReply: "resource" } } as FlowNode;
+    g.nodes.ai = {
+      type: "ai",
+      data: {
+        webhookUrl: "https://n8n.example.com/webhook/x",
+        mode: "decide",
+        instructions: "Decide if the lead is viable",
+        branches: ["viable", "error"],
+        timeoutMinutes: 60,
+      },
+      out: { viable: "resource", error: "resource" },
+    };
+    const text = messagesOf(g).join("|");
+    expect(text).toMatch(/can't be "error", "noReply" or "pide_recurso"/);
+    expect(text).toMatch(/Connect the "noReply" output/);
+  });
+
+  it("an AI block can't open the conversation", () => {
+    const g = qualifyGraph();
+    g.nodes.trigger = { ...trigger, out: { next: "ai" } } as FlowNode;
+    g.nodes.ai = {
+      type: "ai",
+      data: {
+        webhookUrl: "http://n8n.example.com/x",
+        mode: "write",
+        instructions: "x",
+        branches: ["viable"],
+        timeoutMinutes: 60,
+      },
+      out: { viable: "resource", error: "resource", noReply: "resource" },
+    };
+    const text = messagesOf(g).join("|");
+    expect(text).toMatch(/first block after the trigger/);
+    expect(text).toMatch(/must start with https/);
+  });
 });

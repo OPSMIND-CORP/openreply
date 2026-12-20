@@ -79,6 +79,12 @@ model Workspace {
   notifyWebhookUrl String?
   notifySecret     String?
 
+  // AI block: signing secret for the n8n webhook and the monthly spending limits.
+  aiSecret          String?
+  aiMonthlyCapUsd   Decimal   @default(50) @db.Decimal(12, 6)
+  aiMonthlyMaxCalls Int       @default(30000)
+  aiUsage           AiUsage[]
+
   leads             Lead[]
   members           WorkspaceMember[]
   invitations       WorkspaceInvitation[]
@@ -445,6 +451,8 @@ model FlowRun {
   resourceSentAt     DateTime?
   pausedReason       String?
   stepCount          Int           @default(0)
+  // AI turns used in the current ai block
+  aiTurns            Int           @default(0)
   // Answers collected in this run
   vars               Json          @default("{}")
   // "viable" | "no_viable" | null
@@ -502,4 +510,21 @@ model Lead {
 
   @@unique([instagramAccountId, igUserId])
   @@index([workspaceId])
+}
+
+model AiUsage {
+  id          String   @id @default(cuid())
+  workspaceId String
+  // "2026-12"
+  month       String
+  calls       Int      @default(0)
+  costUsd     Decimal  @default(0) @db.Decimal(12, 6)
+  warned80    Boolean  @default(false)
+  warnedCap   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, month])
 }
