@@ -26,7 +26,7 @@ export default function OpeningPanel(p: OpeningPanelProps) {
           <textarea
             value={p.message}
             onChange={(e) => p.onMessageChange(e.target.value)}
-            placeholder="Hey there! I'm so happy you're here"
+            placeholder="¡Hola! Gracias por comentar"
             rows={3}
             className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-foreground placeholder:text-zinc-500 focus:border-accent/40 focus:outline-none resize-none"
             maxLength={1000}
@@ -34,7 +34,7 @@ export default function OpeningPanel(p: OpeningPanelProps) {
           <input
             value={p.buttonLabel}
             onChange={(e) => p.onButtonLabelChange(e.target.value)}
-            placeholder="Send me the link"
+            placeholder="Envíamelo"
             className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-foreground placeholder:text-zinc-500 focus:border-accent/40 focus:outline-none"
             maxLength={64}
           />

@@ -255,7 +255,7 @@ export default function FreePanel(p: FreePanelProps) {
               <Tokens />
             </Field>
             <Field label="Button label">
-              <Line value={d.label} max={20} placeholder="Get the guide" onChange={(label) => patch({ label })} />
+              <Line value={d.label} max={20} placeholder="Abrir recurso" onChange={(label) => patch({ label })} />
             </Field>
             <Field label="Link" hint="Must start with https://. Clicks are counted.">
               <Line value={d.url} placeholder="https://..." onChange={(url) => patch({ url })} />

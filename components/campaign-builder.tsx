@@ -156,7 +156,7 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
   const [requireFollow, setRequireFollow] = useState(false);
   const [followPromptMessage, setFollowPromptMessage] = useState("");
   const [followPromptButtonLabel, setFollowPromptButtonLabel] =
-    useState("i'm following");
+    useState("Ya te sigo");
   const [followUpEnabled, setFollowUpEnabled] = useState(false);
   const [followUpMessage, setFollowUpMessage] = useState("");
   const [followUpDelayMinutes, setFollowUpDelayMinutes] = useState(0);
@@ -209,7 +209,7 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
         requireFollow,
         followPromptMessage: requireFollow ? followPromptMessage.trim() : "",
         followPromptButtonLabel: requireFollow
-          ? followPromptButtonLabel.trim() || "i'm following"
+          ? followPromptButtonLabel.trim() || "Ya te sigo"
           : "",
         followUpEnabled,
         followUpMessage: followUpEnabled ? followUpMessage.trim() : "",
@@ -289,15 +289,15 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
   const handleAdd = useCallback((block: OptionalBlock) => {
     if (block === "opening") {
       setOpeningDmEnabled(true);
-      setOpeningDmMessage((cur) => cur.trim() ? cur : "Want the link? Tap below");
-      setOpeningDmButtonLabel((cur) => cur.trim() ? cur : "Send it");
+      setOpeningDmMessage((cur) => cur.trim() ? cur : "¿Quieres el enlace? Pulsa abajo");
+      setOpeningDmButtonLabel((cur) => cur.trim() ? cur : "Envíamelo");
       setSelectedNodeId("opening");
     } else if (block === "followGate") {
       setRequireFollow(true);
       setSelectedNodeId("follow");
     } else {
       setFollowUpEnabled(true);
-      setFollowUpMessage((cur) => cur.trim() ? cur : "Hope it helps, {username}!");
+      setFollowUpMessage((cur) => cur.trim() ? cur : "¡Espero que te sirva, {username}!");
       setSelectedNodeId("followup");
     }
     setSideTab("block");
@@ -413,7 +413,7 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
         setRequireFollow(c.requireFollow ?? false);
         setFollowPromptMessage(c.followPromptMessage ?? "");
         setFollowPromptButtonLabel(
-          c.followPromptButtonLabel ?? "i'm following"
+          c.followPromptButtonLabel ?? "Ya te sigo"
         );
         setFollowUpEnabled(c.followUpEnabled ?? false);
         setFollowUpMessage(c.followUpMessage ?? "");
@@ -566,7 +566,7 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
       requireFollow,
       followPromptMessage: requireFollow ? followPromptMessage.trim() : "",
       followPromptButtonLabel: requireFollow
-        ? followPromptButtonLabel.trim() || "i'm following"
+        ? followPromptButtonLabel.trim() || "Ya te sigo"
         : "",
       followUpEnabled,
       followUpMessage: followUpEnabled ? followUpMessage.trim() : "",
@@ -937,7 +937,7 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
       secondLinkButtonLabel={secondaryButtonLabel || "Open link"}
       requireFollow={requireFollow}
       followPromptMessage={followPromptMessage}
-      followPromptButtonLabel={followPromptButtonLabel || "i'm following"}
+      followPromptButtonLabel={followPromptButtonLabel || "Ya te sigo"}
       followUpEnabled={followUpEnabled}
       followUpMessage={followUpMessage}
       followUpDelayMinutes={followUpDelayMinutes}

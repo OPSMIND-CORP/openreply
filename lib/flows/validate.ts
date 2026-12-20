@@ -218,6 +218,7 @@ export function validateForPublish(g: FlowGraph): PublishResult {
     for (const l of linkList) {
       if (!l.label.trim() || !l.url.trim()) add(id, "Every link needs a label and a URL");
       else if (!l.url.startsWith("https://")) add(id, "Links must start with https://");
+      else if (!URL.canParse(l.url.trim())) add(id, "Paste your own link in this block before publishing");
     }
 
     if (texts(node).some((t) => t.length > MAX_TEXT)) {

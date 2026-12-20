@@ -56,21 +56,21 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
         hello: {
           type: "message",
           data: {
-            text: "Hey {username}! Want me to send you the guide?",
+            text: "¡Hola {username}! ¿Quieres que te envíe la guía?",
             links: [],
-            choices: [{ label: "Yes, send it" }],
+            choices: [{ label: "Sí, envíamela" }],
           },
           out: { choice0: "resource" },
         },
         resource: {
           type: "resource",
-          data: { text: "Here it is. Hope it helps!", label: "Get the guide", url: "https://example.com/guide" },
+          data: { text: "Aquí la tienes. ¡Espero que te sirva!", label: "Abrir la guía", url: "https://" },
           out: { next: "ask" },
         },
         ask: qualifyingAi({ viable: "notify", no_viable: "end", error: "notify", noReply: "end" }),
         notify: {
           type: "notify",
-          data: { note: "Viable lead, or the AI could not decide: take a look at the conversation" },
+          data: { note: "Lead viable, o la IA no supo decidir: échale un ojo a la conversación" },
           out: {},
         },
         end: END,
@@ -91,9 +91,9 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
         hello: {
           type: "message",
           data: {
-            text: "Hey {username}! Want the guide? One quick question first.",
+            text: "¡Hola {username}! ¿Quieres la guía? Antes, una pregunta rápida.",
             links: [],
-            choices: [{ label: "Sure" }],
+            choices: [{ label: "Claro" }],
           },
           out: { choice0: "sector" },
         },
@@ -101,16 +101,16 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
         call: {
           type: "booking",
           data: {
-            text: "Great, let's talk. Pick a time here:",
-            label: "Book a call",
-            url: "https://cal.example.com/call",
+            text: "Creo que Manuel te puede ayudar con esto. Elige el hueco que mejor te venga:",
+            label: "Reservar llamada",
+            url: "https://opsmind.es/reserva?utm_source=instagram&utm_medium=dm",
             setResult: "viable",
           },
           out: { next: "resource" },
         },
         resource: {
           type: "resource",
-          data: { text: "And here is the guide:", label: "Get the guide", url: "https://example.com/guide" },
+          data: { text: "Y aquí tienes la guía:", label: "Abrir la guía", url: "https://" },
           out: { next: "end" },
         },
         end: END,

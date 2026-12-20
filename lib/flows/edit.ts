@@ -31,13 +31,13 @@ function fresh(kind: AddableKind): unknown {
     case "message":
       return {
         type: "message",
-        data: { text: "Hey {username}! Want me to send it over?", links: [], choices: [{ label: "Yes, send it" }] },
+        data: { text: "¡Hola {username}! ¿Quieres que te lo envíe?", links: [], choices: [{ label: "Sí, envíamelo" }] },
         out: {},
       };
     case "question":
       return {
         type: "question",
-        data: { text: "What do you do?", field: "answer", choices: [], timeoutMinutes: 60 },
+        data: { text: "¿A qué te dedicas?", field: "answer", choices: [], timeoutMinutes: 60 },
         out: {},
       };
     case "condition":
@@ -45,13 +45,13 @@ function fresh(kind: AddableKind): unknown {
     case "resource":
       return {
         type: "resource",
-        data: { text: "Here you go", label: "Get it", url: "https://" },
+        data: { text: "Aquí lo tienes:", label: "Abrir recurso", url: "https://" },
         out: {},
       };
     case "booking":
       return {
         type: "booking",
-        data: { text: "Pick a time that works for you", label: "Book a call", url: "https://" },
+        data: { text: "Elige el hueco que mejor te venga:", label: "Reservar llamada", url: "https://" },
         out: {},
       };
     case "notify":

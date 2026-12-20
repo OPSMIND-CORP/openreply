@@ -14,12 +14,12 @@ export type FollowUpPlan = { nodeId: NodeId; delayMinutes: number; text: string 
 // paths and the DM-message path use different texts on purpose.
 export const DEFAULT_FOLLOW_PROMPT: Record<EntryPath, { text: string; buttonLabel: string }> = {
   comment: {
-    text: "quick favor before i send your link. i don't make any money from this, it's free. if you want to support me, just don't unfollow after, and star the repo on github if it helps you. tap the button once you're following and i'll send it over",
-    buttonLabel: "i'm following",
+    text: "Este recurso es para la comunidad. Sígueme, pulsa el botón y te lo envío ahora mismo.",
+    buttonLabel: "Ya te sigo",
   },
   message: {
-    text: "Almost there! Follow me and tap the button below to grab your link 💛",
-    buttonLabel: "I'm following ✅",
+    text: "Este recurso es para la comunidad. Sígueme, pulsa el botón y te lo envío ahora mismo.",
+    buttonLabel: "Ya te sigo",
   },
 };
 

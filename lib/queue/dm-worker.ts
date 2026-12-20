@@ -725,7 +725,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           renderMessageWithoutLink({
             message: plan.text,
             commenterName,
-          }) || "Here's your link:";
+          }) || "Aquí tienes el enlace:";
         const buttons = buildLinkButtons(
           automation.trackedLinks,
           plan.linkButtonLabel

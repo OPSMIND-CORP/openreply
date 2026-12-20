@@ -126,13 +126,13 @@ describe("recorredor", () => {
     const g = automationToGraph({ dmMessage: "x", requireFollow: true });
     expect(entryPlan(g, "a1", "comment", false)).toMatchObject({
       kind: "followPrompt",
-      buttonLabel: "i'm following",
+      buttonLabel: DEFAULT_FOLLOW_PROMPT.comment.buttonLabel,
       payload: "followcheck:a1",
     });
     expect(entryPlan(g, "a1", "message", null)).toMatchObject({
       kind: "followPrompt",
       text: DEFAULT_FOLLOW_PROMPT.message.text,
-      buttonLabel: "I'm following ✅",
+      buttonLabel: DEFAULT_FOLLOW_PROMPT.message.buttonLabel,
     });
   });
 

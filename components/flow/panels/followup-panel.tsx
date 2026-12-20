@@ -28,7 +28,7 @@ export default function FollowUpPanel(p: FollowUpPanelProps) {
           <textarea
             value={p.message}
             onChange={(e) => p.onMessageChange(e.target.value)}
-            placeholder="Btw just wanted to say thanks for following me, I appreciate the support 🙌"
+            placeholder="¿Pudiste verlo? Si te surge alguna duda, dime"
             rows={3}
             className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-foreground placeholder:text-zinc-500 focus:border-accent/40 focus:outline-none resize-none"
             maxLength={1000}

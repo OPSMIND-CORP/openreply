@@ -115,7 +115,7 @@ export async function sendRevealDirectMessage(
     renderMessageWithoutLink({
       message: text,
       commenterName,
-    }) || "Here's your link:";
+    }) || "Aquí tienes el enlace:";
   const buttons = buildLinkButtons(automation.trackedLinks, linkButtonLabel);
 
   try {
