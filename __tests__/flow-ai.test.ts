@@ -61,6 +61,10 @@ vi.mock("@/lib/meta/oauth", () => ({
   decryptToken: (s: string) => s.replace(/^enc:/, ""),
   encryptToken: (s: string) => `enc:${s}`,
 }));
+vi.mock("@/lib/flows/notify", async (orig) => ({
+  ...(await orig<typeof import("@/lib/flows/notify")>()),
+  sendSpendNotice: mockNotice,
+}));
 
 import {
   callN8n,
@@ -70,6 +74,7 @@ import {
   type AiRequest,
 } from "@/lib/flows/ai";
 import { signBody } from "@/lib/flows/notify";
+import { aiMonthKey, recordAiCost, reserveAiCall } from "@/lib/flows/ai-usage";
 
 const write = { mode: "write" as const, branches: ["viable", "no_viable"], maxChars: 400 };
 const decide = { mode: "decide" as const, branches: ["viable", "no_viable"], maxChars: 400 };
@@ -254,3 +259,66 @@ describe("n8n call: signature and transport", () => {
   });
 });
 
+describe("AI spend cap", () => {
+  const now = new Date("2026-12-20T10:00:00Z");
+  beforeEach(() => {
+    vi.clearAllMocks();
+    db.rows.clear();
+    db.ws = { aiMonthlyCapUsd: 10, aiMonthlyMaxCalls: 100, aiSecret: "enc:s3cret" };
+  });
+
+  it("the month is the calendar month in Madrid", () => {
+    expect(aiMonthKey(new Date("2026-12-31T23:30:00Z"))).toBe("2027-01");
+    expect(aiMonthKey(new Date("2026-12-31T22:30:00Z"))).toBe("2026-12");
+  });
+
+  it("cap reached: the call is refused (so n8n is never called) and the cap notice goes out once", async () => {
+    db.rows.set("w1|2026-12", { id: "w1|2026-12", workspaceId: "w1", month: "2026-12", calls: 5, costUsd: 10, warned80: true, warnedCap: false });
+    expect(await reserveAiCall("w1", now)).toEqual({ allowed: false, reason: "cap" });
+    expect(await reserveAiCall("w1", now)).toEqual({ allowed: false, reason: "cap" });
+    expect(db.rows.get("w1|2026-12")!.calls).toBe(5);
+    expect(mockNotice).toHaveBeenCalledTimes(1);
+    expect(mockNotice.mock.calls[0][1]).toMatchObject({ kind: "cap" });
+  });
+
+  it("the call limit also stops calls", async () => {
+    db.ws.aiMonthlyMaxCalls = 2;
+    expect((await reserveAiCall("w1", now)).allowed).toBe(true);
+    expect((await reserveAiCall("w1", now)).allowed).toBe(true);
+    expect(await reserveAiCall("w1", now)).toEqual({ allowed: false, reason: "calls" });
+  });
+
+  it("a call without usage counts as a call at cost 0", async () => {
+    expect((await reserveAiCall("w1", now)).allowed).toBe(true);
+    await recordAiCost("w1", 0, now);
+    await recordAiCost("w1", Number.NaN, now);
+    await recordAiCost("w1", -5, now);
+    const row = db.rows.get("w1|2026-12")!;
+    expect(row.calls).toBe(1);
+    expect(row.costUsd).toBe(0);
+  });
+
+  it("the 80 % notice is sent once, however many calls cross it", async () => {
+    for (let i = 0; i < 6; i++) {
+      expect((await reserveAiCall("w1", now)).allowed).toBe(true);
+      await recordAiCost("w1", 1.5, now); // 9 USD after the sixth: past 80 % of 10
+    }
+    expect(mockNotice).toHaveBeenCalledTimes(1);
+    expect(mockNotice.mock.calls[0][1]).toMatchObject({ kind: "warn80" });
+    expect(db.rows.get("w1|2026-12")!.costUsd).toBeCloseTo(9);
+  });
+
+  it("two workers recording at the same moment send the warning only once", async () => {
+    await reserveAiCall("w1", now);
+    await Promise.all([recordAiCost("w1", 4.5, now), recordAiCost("w1", 4.5, now)]);
+    expect(mockNotice).toHaveBeenCalledTimes(1);
+  });
+
+  it("reaching the cap sends the cap notice once, after the 80 % one", async () => {
+    for (const cost of [4.9, 4.9, 0.2]) {
+      await reserveAiCall("w1", now);
+      await recordAiCost("w1", cost, now);
+    }
+    expect(mockNotice.mock.calls.map((c) => c[1].kind)).toEqual(["warn80", "cap"]);
+  });
+});

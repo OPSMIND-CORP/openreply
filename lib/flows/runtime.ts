@@ -39,6 +39,7 @@ import type { FlowGraph, FlowNode } from "./graph";
 import { upsertLead } from "./leads";
 import { sendNotification } from "./notify";
 import { callN8n, type AiDecision } from "./ai";
+import { recordAiCost, reserveAiCall } from "./ai-usage";
 import {
   acquireRunLock,
   buildAiRequest,
@@ -308,8 +309,17 @@ function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null)
 
       const request = await buildAiRequest(row, nodeId, input);
       await stillMine();
+      // Cap check, just before the call; it also counts the call.
+      const slot = await reserveAiCall(row.workspaceId);
+      if (!slot.allowed) return fail(`limit_${slot.reason}`, false);
+
       const decision = await callN8n(node.data.webhookUrl, secret, request, { maxChars: input.maxChars });
       await writeAiDecision(row.id, nodeId, attempt, decision);
+      try {
+        await recordAiCost(row.workspaceId, decision.costUsd);
+      } catch (err) {
+        console.error(`[Flow] Could not record the AI cost of run ${row.id}:`, errText(err));
+      }
       if (decision.kind === "error") await fail(decision.reason, true);
       await stillMine();
       return decision;

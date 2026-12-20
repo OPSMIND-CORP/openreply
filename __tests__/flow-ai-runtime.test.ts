@@ -91,6 +91,7 @@ vi.mock("@/lib/queue/client", () => ({
 vi.mock("@/lib/flows/store", () => ({
   loadFlowVersion: vi.fn(async () => ({ versionId: "v1", graph: h.state.graph })),
 }));
+vi.mock("@/lib/flows/ai-usage", () => ({ reserveAiCall: h.reserve, recordAiCost: h.record }));
 vi.mock("@/lib/flows/ai", async (orig) => ({
   ...(await orig<typeof import("@/lib/flows/ai")>()),
   callN8n: h.callN8n,
@@ -238,6 +239,8 @@ beforeEach(() => {
   h.prisma.trackedLink.findMany.mockResolvedValue([]);
   h.queueAdd.mockResolvedValue({});
   h.send.mockImplementation(async () => ({ message_id: `mid_${++s.midSeq}` }));
+  h.reserve.mockResolvedValue({ allowed: true });
+  h.record.mockResolvedValue(undefined);
   addMessage({ runId: "run1", direction: "OUT", nodeId: "ai", attempt: 2, kind: "text", text: "¿Sector?", mid: "m0" });
 });
 
@@ -294,7 +297,8 @@ describe("AI block in the runtime", () => {
       h.state.redis.clear();
       h.state.messages = [];
       addMessage({ runId: "run1", direction: "IN", nodeId: "in:mA", kind: "reply", text: "A" });
-          const gate = deferred<AiDecision>();
+      h.reserve.mockResolvedValue({ allowed: true });
+      const gate = deferred<AiDecision>();
       h.callN8n.mockImplementation(() => gate.promise);
       const job = handleFlowStep(reply("A", "mA"));
       await tick();
@@ -307,6 +311,8 @@ describe("AI block in the runtime", () => {
       expect(h.prisma.lead.update).not.toHaveBeenCalled();
       expect(h.prisma.operationalEvent.create).not.toHaveBeenCalled();
       expect(h.queueAdd).not.toHaveBeenCalled();
+      // the spend of the call that was made is still recorded
+      expect(h.record).toHaveBeenCalledWith("ws1", 0.01);
       expect(h.state.run.status).toBe("PAUSED");
       expect(h.state.run.stepCount).toBe(4);
     }
@@ -330,8 +336,26 @@ describe("AI block in the runtime", () => {
     addMessage({ runId: "run1", direction: "IN", nodeId: "in:mA", kind: "reply", text: "A" });
     await handleFlowStep(reply("A", "mA"));
     expect(h.callN8n).not.toHaveBeenCalled();
+    expect(h.reserve).not.toHaveBeenCalled();
     expect(h.send).not.toHaveBeenCalled();
     expect(h.state.run.status).toBe("DONE");
+  });
+
+  it("with the cap reached n8n is not called and nothing is sent", async () => {
+    h.reserve.mockResolvedValue({ allowed: false, reason: "cap" });
+    addMessage({ runId: "run1", direction: "IN", nodeId: "in:mA", kind: "reply", text: "A" });
+    await handleFlowStep(reply("A", "mA"));
+    expect(h.callN8n).not.toHaveBeenCalled();
+    expect(h.send).not.toHaveBeenCalled();
+    expect(h.state.run.status).toBe("DONE");
+  });
+
+  it("a failed call is still recorded as a call (cost 0)", async () => {
+    addMessage({ runId: "run1", direction: "IN", nodeId: "in:mA", kind: "reply", text: "A" });
+    h.callN8n.mockResolvedValue({ kind: "error", reason: "timeout", costUsd: 0 });
+    await handleFlowStep(reply("A", "mA"));
+    expect(h.record).toHaveBeenCalledWith("ws1", 0);
+    expect(h.send).not.toHaveBeenCalled();
   });
 
   it("a flow without AI blocks takes no lock and touches no Redis", async () => {

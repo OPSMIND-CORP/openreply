@@ -127,6 +127,37 @@ export async function sendNotification(
   await deliver(workspaceId, payload, { runId: payload.run.id }, deps);
 }
 
+export type SpendNotice = {
+  kind: "warn80" | "cap";
+  month: string;
+  costUsd: number;
+  capUsd: number;
+  calls: number;
+  maxCalls: number;
+};
+
+/**
+ * Tells the workspace's webhook about the AI spend (80 % of the limit, or the
+ * limit reached). Same signed delivery as the lead notices; there is no lead or
+ * run, so those fields are null and `type` says what it is.
+ */
+export async function sendSpendNotice(
+  workspaceId: string,
+  notice: SpendNotice,
+  deps: { post?: typeof postJson } = {}
+): Promise<void> {
+  const note =
+    notice.kind === "cap"
+      ? `AI spending limit reached for ${notice.month}: the AI blocks now take their error exit until next month.`
+      : `AI spending is at 80 % of the limit for ${notice.month}.`;
+  await deliver(
+    workspaceId,
+    { type: "ai_spend", lead: null, run: null, note, conversation: [], spend: notice },
+    { month: notice.month },
+    deps
+  );
+}
+
 async function deliver(
   workspaceId: string,
   payload: object,
