@@ -1552,7 +1552,9 @@ async function touchInbound(instagramId: string, userId: string): Promise<void> 
 
 async function processJob(job: Job<DmQueueJob>): Promise<void> {
   if (job.name === FLOW_STEP_JOB_NAME) {
-    return handleFlowStep((job as Job<FlowStepJob>).data);
+    return handleFlowStep((job as Job<FlowStepJob>).data, {
+      lastAttempt: job.attemptsMade + 1 >= (job.opts?.attempts ?? 1),
+    });
   }
   if (job.name === FLOW_RESCUE_JOB_NAME) {
     return handleFlowRescue((job as Job<FlowRescueJob>).data);

@@ -7,6 +7,8 @@ const h = vi.hoisted(() => {
     run: {} as Row,
     messages: [] as Row[],
     midSeq: 0,
+    redis: new Map<string, string>(),
+    redisDown: false,
     failNextSave: false,
     audio: null as Row | null,
     graph: null as unknown,
@@ -48,7 +50,17 @@ vi.mock("@/lib/meta/client", () => {
 });
 vi.mock("@/lib/queue/client", () => ({
   getDMQueue: () => ({ add: vi.fn().mockResolvedValue({}), remove: vi.fn().mockResolvedValue(1) }),
-  getRedisConnection: () => ({ exists: async () => 0, get: async () => null, set: async () => "OK", del: async () => 0 }),
+  getRedisConnection: () => ({
+    exists: async () => 0,
+    get: async () => null,
+    del: async () => 0,
+    set: async (key: string, val: string, ...args: (string | number)[]) => {
+      if (h.state.redisDown) throw new Error("redis down");
+      if (args.includes("NX") && h.state.redis.has(key)) return null;
+      h.state.redis.set(key, val);
+      return "OK";
+    },
+  }),
   FLOW_STEP_JOB_NAME: "flow-step",
   FLOW_RESCUE_JOB_NAME: "flow-rescue",
   FLOW_ECHO_JOB_NAME: "flow-echo",
@@ -59,7 +71,7 @@ vi.mock("@/lib/flows/store", () => ({
   loadFlowVersion: vi.fn(async () => ({ versionId: "v1", graph: h.state.graph })),
 }));
 
-import { MetaApiError } from "@/lib/meta/client";
+import { MetaApiError, RateLimitError } from "@/lib/meta/client";
 import { handleFlowStep } from "@/lib/flows/runtime";
 
 const graph = (error: boolean) => ({
@@ -81,6 +93,8 @@ beforeEach(() => {
   const s = h.state;
   s.messages = [];
   s.midSeq = 0;
+  s.redis = new Map();
+  s.redisDown = false;
   s.failNextSave = false;
   s.audio = { name: "Saludo", transcript: "Hola, soy Manuel" };
   s.graph = graph(true);
@@ -130,6 +144,7 @@ beforeEach(() => {
   h.prisma.lead.create.mockResolvedValue({});
   h.prisma.lead.update.mockResolvedValue({});
   h.prisma.trackedLink.findMany.mockResolvedValue([]);
+  h.prisma.operationalEvent.create.mockResolvedValue({});
   h.sendAudio.mockImplementation(async () => ({ message_id: `mid_${++s.midSeq}` }));
 });
 
@@ -187,5 +202,72 @@ describe("audio block in the runtime", () => {
     await handleFlowStep(startJob());
     expect(h.sendAudio).not.toHaveBeenCalled();
     expect(h.state.run.status).toBe("ABANDONED");
+  });
+
+  const events = () => h.prisma.operationalEvent.create.mock.calls.map((c) => c[0].data);
+  const resetRun = () => {
+    Object.assign(h.state.run, { status: "ACTIVE", currentNodeId: "au", stepCount: 0 });
+    h.state.messages = [];
+  };
+
+  it("a failed audio is visible to the owner, once an hour, without the URL signature", async () => {
+    h.sendAudio.mockRejectedValue(
+      new MetaApiError(100, undefined, undefined, "Cannot download https://dm.test/api/audio/audio_1.m4a?exp=1&sig=abcdef")
+    );
+    await handleFlowStep(startJob());
+    expect(events()).toHaveLength(1);
+    expect(events()[0]).toMatchObject({
+      workspaceId: "ws1",
+      source: "SYSTEM",
+      level: "WARNING",
+      payload: { runId: "run1", nodeId: "au", audioId: "audio_1" },
+    });
+    expect(events()[0].message).toMatch(/^Audio could not be sent: /);
+    expect(JSON.stringify(events())).not.toMatch(/abcdef|sig=[a-f0-9]/);
+
+    resetRun();
+    await handleFlowStep(startJob());
+    expect(events()).toHaveLength(1); // same audio, same hour
+
+    h.state.audio = null; // a missing audio is reported too (after the hour)
+    h.state.redis.clear();
+    resetRun();
+    await handleFlowStep(startJob());
+    expect(events()).toHaveLength(2);
+    expect(events()[1].message).toMatch(/no longer in the library/);
+  });
+
+  it("if Redis is down the failure is still recorded", async () => {
+    h.state.audio = null;
+    h.state.redisDown = true;
+    await handleFlowStep(startJob());
+    expect(events()).toHaveLength(1);
+  });
+
+  it("a transient Meta error is retried, but on the last attempt the flow continues and nothing is sent twice", async () => {
+    h.sendAudio.mockRejectedValue(new (RateLimitError as unknown as new (...a: unknown[]) => Error)(4, undefined, undefined, "slow down"));
+    await expect(handleFlowStep(startJob())).rejects.toThrow("slow down");
+    expect(h.state.run.status).toBe("ACTIVE");
+    await handleFlowStep(startJob(), { lastAttempt: true });
+    expect(h.sendAudio).toHaveBeenCalledTimes(2);
+    expect(h.state.run.status).toBe("DONE");
+    expect(h.state.run.currentNodeId).toBe("bad");
+    expect(events()).toHaveLength(1);
+
+    // a network failure is the same
+    h.sendAudio.mockReset().mockRejectedValue(new Error("socket hang up"));
+    resetRun();
+    await handleFlowStep(startJob(), { lastAttempt: true });
+    expect(h.state.run.currentNodeId).toBe("bad");
+  });
+
+  it("without a public base URL in production the audio fails for good and says why", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("NEXTAUTH_URL", "");
+    await handleFlowStep(startJob());
+    vi.unstubAllEnvs();
+    expect(h.sendAudio).not.toHaveBeenCalled();
+    expect(h.state.run.currentNodeId).toBe("bad");
+    expect(events()[0].message).toMatch(/NEXTAUTH_URL/);
   });
 });

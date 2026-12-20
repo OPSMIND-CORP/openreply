@@ -54,13 +54,15 @@ import {
   turnId,
   writeAiDecision,
 } from "./ai-run";
-import { signedAudioUrl } from "@/lib/audio/sign";
+import { AudioUrlError, scrubSignedUrls, signedAudioUrl } from "@/lib/audio/sign";
 import { legacyTrackedLinks } from "./links";
 import { DEFAULT_FOLLOW_PROMPT } from "./walk";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Longest transcript kept in the conversation text of an audio. */
 const AUDIO_TEXT_MAX = 600;
+/** Pause after a sent audio before the next message, so the audio reaches the chat first. */
+const AUDIO_SETTLE_MS = 3_000;
 const OPEN_STATUSES = ["ACTIVE", "WAITING", "PAUSED"] as const;
 /** The rescue fires an hour before Meta closes the 24 h window. */
 const RESCUE_AFTER_MS = 23 * 60 * 60 * 1000;
@@ -84,7 +86,39 @@ function isUniqueViolation(err: unknown): boolean {
 }
 
 function errText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  // Audio URLs carry a signature: it never goes into a log or an event.
+  return scrubSignedUrls(err instanceof Error ? err.message : String(err));
+}
+
+/**
+ * Tells the owner an audio could not be sent (it shows in the logs page), at most
+ * once per audio per hour. If Redis fails the event is still recorded.
+ */
+async function reportAudioFailure(
+  row: { id: string; workspaceId: string },
+  nodeId: string,
+  audioId: string,
+  reason: string
+): Promise<void> {
+  try {
+    const first = await getRedisConnection().set(`audiofail:${audioId}`, "1", "EX", 3600, "NX");
+    if (first === null) return;
+  } catch (err) {
+    console.error("[Flow] Could not rate-limit the audio failure event:", errText(err));
+  }
+  try {
+    await prisma.operationalEvent.create({
+      data: {
+        workspaceId: row.workspaceId,
+        source: "SYSTEM",
+        level: "WARNING",
+        message: scrubSignedUrls(`Audio could not be sent: ${reason}`).slice(0, 500),
+        payload: { runId: row.id, nodeId, audioId },
+      },
+    });
+  } catch (err) {
+    console.error("[Flow] Could not record the audio failure:", errText(err));
+  }
 }
 
 // ─── Events across the queue ────────────────────────────────────────────────────
@@ -226,7 +260,9 @@ function buildEffects(
   graph: FlowGraph,
   lastInboundAt: Date | null,
   /** The run lock this step holds (flows with AI blocks only). */
-  lockToken?: string
+  lockToken?: string,
+  /** The queue will not retry this job again: a transient audio failure becomes permanent. */
+  lastAttempt = false
 ): EngineEffects {
   const { automation } = row;
   const igId = automation.instagramAccount.instagramId;
@@ -345,6 +381,11 @@ function buildEffects(
       return decision;
     },
 
+    async afterAudioPause() {
+      // Meta fetches the audio asynchronously: a text sent right after could arrive before it.
+      await new Promise((r) => setTimeout(r, AUDIO_SETTLE_MS));
+    },
+
     async typingPause(text) {
       await new Promise((r) => setTimeout(r, Math.min(1_000 + text.length * 25, 3_500)));
     },
@@ -373,6 +414,7 @@ function buildEffects(
       // What the conversation will show for this message. An audio is stored as
       // [audio: …] so the AI block, which reads the conversation, knows what was said.
       let claimText: string;
+      let audioUrl = "";
       if (msg.kind === "audio") {
         const audio = await prisma.audioAsset.findFirst({
           where: { id: msg.audioId, workspaceId: row.workspaceId },
@@ -381,6 +423,15 @@ function buildEffects(
         if (!audio) {
           // Deleted or never uploaded: permanent, the flow takes its error exit and goes on.
           console.error(`[Flow] Audio ${msg.audioId} not found for run ${row.id}`);
+          await reportAudioFailure(row, nodeId, msg.audioId, "the audio is no longer in the library");
+          return "failed";
+        }
+        try {
+          audioUrl = signedAudioUrl(msg.audioId);
+        } catch (err) {
+          if (!(err instanceof AudioUrlError)) throw err;
+          console.error(`[Flow] ${err.message}`);
+          await reportAudioFailure(row, nodeId, msg.audioId, err.message);
           return "failed";
         }
         claimText = `[audio: ${(audio.transcript?.trim() || audio.name).slice(0, AUDIO_TEXT_MAX)}]`;
@@ -412,12 +463,19 @@ function buildEffects(
       if (!accessToken) return "failed";
       const name = await leadName();
       try {
-        const mid = await dispatch(accessToken, graph, igId, row, msg, graph.nodes[nodeId], name);
+        const mid = await dispatch(accessToken, graph, igId, row, msg, graph.nodes[nodeId], name, audioUrl);
         if (mid) await prisma.flowMessage.update({ where: { id: claimed.id }, data: { mid } });
         return "sent";
       } catch (err) {
-        if (isTransientMetaError(err)) throw err;
-        console.error(`[Flow] Permanent send failure for run ${row.id}:`, errText(err));
+        const transient = isTransientMetaError(err);
+        // Meta answers a transient code for an audio it can't download, so the retries
+        // would run out with the run stuck on this block: on the last attempt the audio
+        // gives up (the flow continues; the claim stays, so nothing is ever sent twice).
+        if (transient && !(msg.kind === "audio" && lastAttempt)) throw err;
+        console.error(`[Flow] ${transient ? "Giving up" : "Permanent send failure"} for run ${row.id}:`, errText(err));
+        if (msg.kind === "audio") {
+          await reportAudioFailure(row, nodeId, msg.audioId, `Meta did not accept it (${errText(err)})`);
+        }
         return "failed";
       }
     },
@@ -517,7 +575,8 @@ async function dispatch(
   row: RunRow,
   msg: OutboundMessage,
   node: FlowNode | undefined,
-  username: string | null
+  username: string | null,
+  audioUrl: string
 ): Promise<string | undefined> {
   const text = (t: string) => renderMessageWithoutLink({ message: t, commenterName: username });
   const to = row.igUserId;
@@ -555,7 +614,7 @@ async function dispatch(
       }
     }
     case "audio":
-      return (await sendDirectAudio(accessToken, igId, to, signedAudioUrl(msg.audioId))).message_id;
+      return (await sendDirectAudio(accessToken, igId, to, audioUrl)).message_id;
     case "legacyLinks":
       await sendRevealDirectMessage(
         accessToken,
@@ -590,8 +649,12 @@ type Deferred = "busy" | "slots";
  * time in the process, and one step per run (a Redis lock). A step that can't
  * start now is not lost: the caller puts the same job back on the queue.
  */
-export async function handleFlowStep(job: FlowStepJob): Promise<void> {
-  const res = await applyEvent(job.runId, reviveEvent(job.event));
+export async function handleFlowStep(
+  job: FlowStepJob,
+  /** Set by the worker on the job's last try (BullMQ attempts used up). */
+  opts: { lastAttempt?: boolean } = {}
+): Promise<void> {
+  const res = await applyEvent(job.runId, reviveEvent(job.event), { lastAttempt: opts.lastAttempt });
   if (!res) return;
   const n = (job.deferrals ?? 0) + (res === "busy" ? 1 : 0);
   if (res === "busy" && n > MAX_DEFERRALS) {
@@ -633,7 +696,7 @@ async function dropDeferred(runId: string, what: string): Promise<void> {
 async function applyEvent(
   runId: string,
   ev: EngineEvent,
-  opts: { rescue?: boolean } = {}
+  opts: { rescue?: boolean; lastAttempt?: boolean } = {}
 ): Promise<Deferred | undefined> {
   const row = await loadRunRow(runId);
   if (!row) return;
@@ -689,7 +752,7 @@ async function supersededReply(row: RunRow, graph: FlowGraph, ev: EngineEvent): 
 async function applyLoop(
   runId: string,
   ev: EngineEvent,
-  opts: { rescue?: boolean },
+  opts: { rescue?: boolean; lastAttempt?: boolean },
   first?: { row: RunRow; loaded: LoadedFlow },
   lockToken?: string
 ): Promise<void> {
@@ -708,7 +771,7 @@ async function applyLoop(
         ? ev.at
         : state.lastInboundAt;
     if (await supersededReply(row, loaded.graph, ev)) return;
-    const fx = buildEffects(row, loaded.graph, inbound, lockToken);
+    const fx = buildEffects(row, loaded.graph, inbound, lockToken, opts.lastAttempt);
     let next: RunState;
     try {
       next = await advance(loaded.graph, state, ev, fx);

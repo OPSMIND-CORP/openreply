@@ -80,10 +80,17 @@ export type EngineEffects = {
   callAi(nodeId: string, attempt: number, input: AiTurnInput): Promise<AiDecision>;
   /** Waits as long as a person would take to type `text`, between two parts of one answer. */
   typingPause?(text: string): Promise<void>;
+  /** Gives Meta time to deliver a just-sent audio before the next message goes out. */
+  afterAudioPause?(): Promise<void>;
   now(): Date;
 };
 
 export const MAX_STEPS_PER_ADVANCE = 25;
+
+/** Blocks that send something as soon as they run. */
+const SENDS: ReadonlySet<FlowNode["type"]> = new Set([
+  "opening", "followGate", "links", "text", "message", "question", "resource", "booking", "audio", "ai",
+]);
 
 const TERMINAL = new Set<RunState["status"]>(["DONE", "FAILED", "ABANDONED"]);
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -396,6 +403,9 @@ async function run_(
         if (r === "windowClosed") return sendFailed(s, r);
         // A permanent failure (file missing, Meta rejects it) must not end the conversation.
         nextId = r === "failed" ? (port(node, "error") ?? port(node, "next")) : port(node, "next");
+        if (r === "sent" && nextId && SENDS.has(g.nodes[nextId]?.type as FlowNode["type"])) {
+          await fx.afterAudioPause?.();
+        }
         break;
       }
       case "notify":

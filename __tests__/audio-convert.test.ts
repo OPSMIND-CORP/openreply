@@ -61,12 +61,58 @@ describe("convertToM4a never runs ffmpeg on the wrong thing", () => {
     });
     await expect(convertToM4a(samples.mp3)).rejects.toBeInstanceOf(AudioError);
     const first = calls[0];
-    expect(first.cmd).toBe("ffprobe");
+    expect(first.cmd).toMatch(/ffprobe/);
     expect(Array.isArray(first.args)).toBe(true);
     const f = first.args.indexOf("-f");
     expect(first.args[f + 1]).toBe("mp3");
     expect(first.args[first.args.indexOf("-protocol_whitelist") + 1]).toBe("file");
     expect(first.opts.shell).toBeFalsy();
     expect(first.opts.timeout).toBeGreaterThan(0);
+  });
+});
+
+describe("recordings without a duration in the header (browser MediaRecorder)", () => {
+  type Cb = (e: Error | null, r?: unknown) => void;
+  // ffprobe: input has audio but no duration; the converted output reports `outSeconds`.
+  function scriptTools(outSeconds: number) {
+    const ffmpegArgs: string[][] = [];
+    h.execFile.mockImplementation(async (cmd: string, args: string[], opts: { cwd: string }, cb: Cb) => {
+      const { writeFile } = await import("node:fs/promises");
+      if (cmd === "ffmpeg") {
+        ffmpegArgs.push(args);
+        await writeFile(`${opts.cwd}/${args.at(-1)}`, Buffer.from("converted"));
+        return cb(null, "");
+      }
+      const isOutput = args.includes("mov");
+      cb(null, JSON.stringify({
+        streams: [{ codec_type: "audio" }],
+        format: isOutput ? { duration: String(outSeconds) } : {},
+      }));
+    });
+    return ffmpegArgs;
+  }
+  const webm = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(64)]);
+
+  beforeEach(() => vi.clearAllMocks());
+
+  it("is converted with a cap just over the limit and takes its duration from the output", async () => {
+    const calls = scriptTools(42.2);
+    const res = await convertToM4a(webm);
+    expect(res.durationSec).toBe(43);
+    const cap = Number(calls[0][calls[0].indexOf("-t") + 1]);
+    expect(cap).toBeGreaterThan(300);
+    expect(cap).toBeLessThan(330);
+  });
+
+  it("a longer recording is rejected, not silently cut", async () => {
+    scriptTools(305);
+    await expect(convertToM4a(webm)).rejects.toThrow("The audio is longer than 5 minutes");
+  });
+
+  it("a missing ffmpeg is our problem (500), not a damaged file", async () => {
+    h.execFile.mockImplementation((_c: string, _a: string[], _o: unknown, cb: Cb) =>
+      cb(Object.assign(new Error("spawn ffprobe ENOENT"), { code: "ENOENT" }))
+    );
+    await expect(convertToM4a(samples.mp3)).rejects.toMatchObject({ status: 500, message: "The audio could not be processed" });
   });
 });

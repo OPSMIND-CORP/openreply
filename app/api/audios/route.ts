@@ -78,9 +78,25 @@ export async function GET() {
   });
 }
 
+// Each upload is buffered and converted in memory: only a few at a time per process.
+const MAX_UPLOADS_IN_FLIGHT = 3;
+let uploadsInFlight = 0;
+
 export async function POST(request: NextRequest) {
   const { ctx, error } = await context(true);
   if (!ctx) return error;
+  if (uploadsInFlight >= MAX_UPLOADS_IN_FLIGHT) {
+    return fail("Too many audios are being uploaded right now. Try again in a moment", 429);
+  }
+  uploadsInFlight++;
+  try {
+    return await upload(request, ctx.workspaceId);
+  } finally {
+    uploadsInFlight--;
+  }
+}
+
+async function upload(request: NextRequest, workspaceId: string) {
 
   // Refuse before buffering anything.
   const declared = Number(request.headers.get("content-length"));
@@ -117,7 +133,7 @@ export async function POST(request: NextRequest) {
 
   const created = await prisma.audioAsset.create({
     data: {
-      workspaceId: ctx.workspaceId,
+      workspaceId: workspaceId,
       name: name.data,
       transcript: transcript.data || null,
       mime: converted.mime,

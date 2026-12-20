@@ -36,6 +36,17 @@ async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/** ffmpeg missing, killed by the timeout or out of memory: our problem, not the file's. */
+function isToolFailure(err: unknown): boolean {
+  const e = err as { code?: unknown; killed?: boolean; signal?: unknown };
+  return typeof e.code === "string" || e.killed === true || e.signal != null;
+}
+
+function toolFailure(what: string, err: unknown): AudioError {
+  console.error(`[Audio] ${what} failed:`, err instanceof Error ? err.message : err);
+  return new AudioError("The audio could not be processed", 500);
+}
+
 function run(cmd: string, args: string[], cwd: string, timeout: number): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
@@ -106,14 +117,19 @@ export async function convertToM4a(input: Buffer): Promise<ConvertedAudio> {
       let info: Probe;
       try {
         info = await probe(inFile, dir, format.demuxer);
-      } catch {
+      } catch (err) {
+        if (isToolFailure(err)) throw toolFailure("ffprobe", err);
         throw new AudioError("The file could not be read as audio. It may be damaged");
       }
       if (info.audioStreams === 0) throw new AudioError("The file has no audio track");
-      if (!Number.isFinite(info.durationSec) || info.durationSec <= 0) {
+      // A browser recording (MediaRecorder webm, fragmented mp4) has no duration in
+      // its header. Then the length is only known after converting: cut a little past
+      // the limit and reject if the result is longer than the limit (never keep a cut).
+      const knownDuration = Number.isFinite(info.durationSec) && info.durationSec > 0;
+      if (Number.isFinite(info.durationSec) && info.durationSec <= 0) {
         throw new AudioError("The file could not be read as audio. It may be damaged");
       }
-      if (info.durationSec > MAX_AUDIO_SECONDS + 0.5) {
+      if (knownDuration && info.durationSec > MAX_AUDIO_SECONDS + 0.5) {
         throw new AudioError("The audio is longer than 5 minutes");
       }
 
@@ -129,7 +145,7 @@ export async function convertToM4a(input: Buffer): Promise<ConvertedAudio> {
             "-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact",
             "-ac", "1", "-ar", "44100",
             "-c:a", "aac", "-b:a", "80k",
-            "-t", String(MAX_AUDIO_SECONDS),
+            "-t", String(knownDuration ? MAX_AUDIO_SECONDS : MAX_AUDIO_SECONDS + 10),
             "-movflags", "+faststart",
             "-f", "ipod",
             outFile,
@@ -137,7 +153,8 @@ export async function convertToM4a(input: Buffer): Promise<ConvertedAudio> {
           dir,
           CONVERT_TIMEOUT_MS
         );
-      } catch {
+      } catch (err) {
+        if (isToolFailure(err)) throw toolFailure("ffmpeg", err);
         throw new AudioError("The audio could not be converted. Try another file");
       }
 
@@ -145,13 +162,18 @@ export async function convertToM4a(input: Buffer): Promise<ConvertedAudio> {
       if (data.length === 0 || data.length > MAX_AUDIO_UPLOAD_BYTES) {
         throw new AudioError("The converted audio is not valid");
       }
-      let durationSec = Math.ceil(info.durationSec);
+      let durationSec = knownDuration ? Math.ceil(info.durationSec) : NaN;
       try {
         const out = await probe(outFile, dir, "mov");
         if (Number.isFinite(out.durationSec) && out.durationSec > 0) durationSec = Math.ceil(out.durationSec);
-      } catch {
+      } catch (err) {
+        if (!knownDuration) throw isToolFailure(err) ? toolFailure("ffprobe", err) : new AudioError("The file could not be read as audio. It may be damaged");
         // the input's duration is close enough
       }
+      if (!Number.isFinite(durationSec) || durationSec <= 0) {
+        throw new AudioError("The file could not be read as audio. It may be damaged");
+      }
+      if (durationSec > MAX_AUDIO_SECONDS + 1) throw new AudioError("The audio is longer than 5 minutes");
       return { data, mime: "audio/mp4" as const, size: data.length, durationSec };
     } finally {
       await rm(dir, { recursive: true, force: true }).catch(() => {});
