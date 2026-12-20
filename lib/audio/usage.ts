@@ -53,3 +53,25 @@ export async function campaignsUsingAudios(workspaceId: string): Promise<Map<str
 
   return new Map([...used].map(([id, names]) => [id, [...names].sort()]));
 }
+
+/** Audio blocks that point to an audio this workspace does not have (deleted, or from another workspace). */
+export async function missingAudioBlocks(
+  graph: { nodes: Record<string, { type: string; data?: unknown }> },
+  workspaceId: string
+): Promise<{ nodeId: string; message: string }[]> {
+  const wanted = Object.entries(graph.nodes).flatMap(([nodeId, node]) =>
+    node.type === "audio" ? [{ nodeId, audioId: (node.data as { audioId: string }).audioId }] : []
+  );
+  if (wanted.length === 0) return [];
+  const found = await prisma.audioAsset.findMany({
+    where: { workspaceId, id: { in: wanted.map((w) => w.audioId) } },
+    select: { id: true },
+  });
+  const have = new Set(found.map((a) => a.id));
+  return wanted
+    .filter((w) => !have.has(w.audioId))
+    .map((w) => ({
+      nodeId: w.nodeId,
+      message: "This audio is no longer in your library. Choose another one before publishing",
+    }));
+}

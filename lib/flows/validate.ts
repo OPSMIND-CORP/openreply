@@ -168,6 +168,10 @@ export function validateForPublish(g: FlowGraph): PublishResult {
       }
     }
 
+    if (node.type === "audio" && !node.data.audioId.trim()) {
+      add(id, "Choose an audio from the library");
+    }
+
     if (node.type === "question") {
       const { field, choices, timeoutMinutes } = node.data;
       if (choices.length > 0 && !out.other && !out.answer) {

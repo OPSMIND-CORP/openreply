@@ -14,6 +14,7 @@ import {
   BellRing,
   Tag,
   Bot,
+  Mic,
   type LucideIcon,
 } from "lucide-react";
 import type { BlockKind } from "@/lib/flows/canvas";
@@ -56,6 +57,7 @@ export const BLOCK_META: Record<BlockKind, { icon: LucideIcon; category: Categor
   condition: { icon: GitBranch, category: "condition" },
   resource: { icon: FileDown, category: "resource" },
   booking: { icon: CalendarCheck, category: "resource" },
+  audio: { icon: Mic, category: "message" },
   notify: { icon: BellRing, category: "notify" },
   setResult: { icon: Tag, category: "condition" },
   ai: { icon: Bot, category: "ai" },

@@ -8,6 +8,7 @@ export type AddableKind =
   | "condition"
   | "resource"
   | "booking"
+  | "audio"
   | "notify"
   | "setResult"
   | "wait"
@@ -54,6 +55,8 @@ function fresh(kind: AddableKind): unknown {
         data: { text: "Elige el hueco que mejor te venga:", label: "Reservar llamada", url: "https://" },
         out: {},
       };
+    case "audio":
+      return { type: "audio", data: { audioId: "" }, out: {} };
     case "notify":
       return { type: "notify", data: { note: "This lead needs you" }, out: {} };
     case "setResult":

@@ -530,3 +530,50 @@ describe("flow engine: AI block", () => {
     expect(f.aiCalls).toHaveLength(4);
   });
 });
+
+describe("flow engine: audio block", () => {
+  const audioGraph = (out: { next: string; error?: string }): FlowGraph => ({
+    schema: 1,
+    start: "au",
+    nodes: {
+      au: { type: "audio", data: { audioId: "audio_1" }, out },
+      ok: { type: "text", data: { text: "sigue" }, out: { next: "end" } },
+      bad: { type: "text", data: { text: "fallo" }, out: { next: "end" } },
+      end,
+    },
+  });
+
+  it("sends the audio with the step's own attempt number and goes on by next", async () => {
+    const f = fakeFx();
+    const out = await advance(audioGraph({ next: "ok", error: "bad" }), run({ nodeId: "au", stepCount: 4 }), { kind: "start" }, f.fx);
+    expect(f.sent[0]).toEqual({ msg: { kind: "audio", audioId: "audio_1" }, nodeId: "au" });
+    expect(f.sent.map((s) => s.nodeId)).toEqual(["au", "ok"]);
+    expect(out.status).toBe("DONE");
+  });
+
+  it("a permanent failure does not kill the conversation: error exit if connected, otherwise next", async () => {
+    for (const [out, expected] of [
+      [{ next: "ok", error: "bad" }, "bad"],
+      [{ next: "ok" }, "ok"],
+    ] as const) {
+      const sent: string[] = [];
+      const f = fakeFx();
+      const base = f.fx.send;
+      f.fx.send = async (msg, nodeId, attempt) => {
+        if (msg.kind === "audio") return "failed";
+        sent.push(nodeId);
+        return base(msg, nodeId, attempt);
+      };
+      const res = await advance(audioGraph(out), run({ nodeId: "au" }), { kind: "start" }, f.fx);
+      expect(sent).toEqual([expected]);
+      expect(res.status).toBe("DONE");
+    }
+  });
+
+  it("outside the 24 h window the run is abandoned like for any other block", async () => {
+    const f = fakeFx({ sendResult: "windowClosed" });
+    const res = await advance(audioGraph({ next: "ok", error: "bad" }), run({ nodeId: "au" }), { kind: "start" }, f.fx);
+    expect(res.status).toBe("ABANDONED");
+    expect(f.sent).toHaveLength(0);
+  });
+});

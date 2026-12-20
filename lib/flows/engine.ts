@@ -38,6 +38,8 @@ export type OutboundMessage =
       choices: { label: string; payload: string }[];
     }
   | { kind: "quick"; text: string; choices: { label: string; payload: string }[] }
+  /** An audio of the library; the runtime resolves the file, signs its URL and records `[audio: …]`. */
+  | { kind: "audio"; audioId: string }
   /** Phase-1 "links" block: the runtime resolves the campaign's tracked links. */
   | { kind: "legacyLinks"; text: string; linkButtonLabel: string | null };
 
@@ -387,6 +389,13 @@ async function run_(
         }
         if (node.type === "booking" && node.data.setResult) s.result = node.data.setResult;
         nextId = port(node, "next");
+        break;
+      }
+      case "audio": {
+        const r = await fx.send({ kind: "audio", audioId: node.data.audioId }, id, s.stepCount);
+        if (r === "windowClosed") return sendFailed(s, r);
+        // A permanent failure (file missing, Meta rejects it) must not end the conversation.
+        nextId = r === "failed" ? (port(node, "error") ?? port(node, "next")) : port(node, "next");
         break;
       }
       case "notify":

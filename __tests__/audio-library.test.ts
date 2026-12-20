@@ -125,3 +125,22 @@ describe("audio library", () => {
     expect((await GET()).status).toBe(200);
   });
 });
+
+describe("publishing checks the audios", () => {
+  it("names the audio blocks whose audio is not in the workspace (deleted, or another workspace's)", async () => {
+    const { missingAudioBlocks } = await import("@/lib/audio/usage");
+    h.prisma.audioAsset.findMany.mockImplementation(async ({ where }: { where: { workspaceId: string; id: { in: string[] } } }) =>
+      h.assets.filter((a) => a.workspaceId === where.workspaceId && where.id.in.includes(a.id as string)).map((a) => ({ id: a.id }))
+    );
+    const graph = {
+      nodes: {
+        ok: { type: "audio", data: { audioId: "audio_ws1" } },
+        gone: { type: "audio", data: { audioId: "deleted" } },
+        theirs: { type: "audio", data: { audioId: "audio_ws2" } },
+        end: { type: "end", data: {} },
+      },
+    };
+    const missing = await missingAudioBlocks(graph, "ws1");
+    expect(missing.map((m) => m.nodeId)).toEqual(["gone", "theirs"]);
+  });
+});

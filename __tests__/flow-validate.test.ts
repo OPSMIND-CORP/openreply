@@ -265,3 +265,32 @@ describe("validateForPublish", () => {
     expect(text).toMatch(/must start with https/);
   });
 });
+
+describe("audio block", () => {
+  it("needs an audio chosen, can't open the conversation and doesn't count as a wait in a loop", () => {
+    const g = qualifyGraph();
+    g.nodes.sector = {
+      type: "question",
+      data: { text: "Which sector are you in?", field: "sector", choices: [], timeoutMinutes: 60 },
+      out: { answer: "audio", noReply: "resource" },
+    };
+    g.nodes.audio = { type: "audio", data: { audioId: "" }, out: { next: "check" } };
+    expect(messagesOf(g).join("|")).toMatch(/Choose an audio/);
+    g.nodes.audio = { type: "audio", data: { audioId: "a1" }, out: { next: "check" } };
+    expect(messagesOf(g)).toEqual([]);
+
+    const opens = qualifyGraph();
+    opens.nodes.trigger = { ...trigger, out: { next: "audio" } } as FlowNode;
+    opens.nodes.audio = { type: "audio", data: { audioId: "a1" }, out: { next: "hello" } };
+    expect(messagesOf(opens).join("|")).toMatch(/first block after the trigger/);
+
+    const loop = qualifyGraph();
+    loop.nodes.audio = { type: "audio", data: { audioId: "a1" }, out: { next: "audio" } };
+    loop.nodes.sector = {
+      type: "question",
+      data: { text: "Which sector are you in?", field: "sector", choices: [], timeoutMinutes: 60 },
+      out: { answer: "audio", noReply: "resource" },
+    };
+    expect(messagesOf(loop).join("|")).toMatch(/never waits/);
+  });
+});

@@ -88,6 +88,12 @@ type NodeBody =
       };
       out: { next: NodeId };
     }
+  | {
+      type: "audio";
+      data: { audioId: string };
+      // error: taken when the audio can't be sent (missing, rejected by Meta); next if not connected.
+      out: { next: NodeId; error?: NodeId };
+    }
   | { type: "notify"; data: { note: string }; out: { next?: NodeId } }
   | {
       type: "setResult";
@@ -222,6 +228,11 @@ const nodeSchema = z.discriminatedUnion("type", [
     type: z.literal("booking"),
     data: link.extend({ text: z.string(), setResult: z.literal("viable").optional() }),
     out: next,
+  }),
+  z.object({
+    type: z.literal("audio"),
+    data: z.object({ audioId: z.string() }),
+    out: z.object({ next: z.string(), error: z.string().optional() }),
   }),
   z.object({
     type: z.literal("notify"),

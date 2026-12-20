@@ -14,6 +14,7 @@ export type BlockKind =
   | "condition"
   | "resource"
   | "booking"
+  | "audio"
   | "notify"
   | "setResult"
   | "ai";
@@ -92,6 +93,7 @@ const RANK: Record<BlockKind, number> = {
   condition: 3,
   resource: 3,
   booking: 3,
+  audio: 3,
   notify: 3,
   setResult: 3,
   ai: 3,
@@ -170,6 +172,11 @@ export function portsOf(node: FlowNode): PortInfo[] {
       return [
         ...node.data.rules.map((r, i) => ({ id: `rule${i}`, label: ruleLabel(r), inline: true })),
         { id: "else", label: "Otherwise" },
+      ];
+    case "audio":
+      return [
+        { id: "next", label: "Then" },
+        { id: "error", label: "Error" },
       ];
     case "ai":
       return [
@@ -304,6 +311,13 @@ function describe(node: FlowNode, extras: CanvasExtras): Described {
         bubble: bubbleOf(node.data.text) ?? "",
         links: node.data.label ? [node.data.label] : [],
         caption: node.data.setResult ? "Marks the lead as viable" : undefined,
+        variant: "card",
+      };
+    case "audio":
+      return {
+        title: "Audio",
+        summary: node.data.audioId ? "Sends a voice note" : "No audio chosen yet",
+        caption: node.data.audioId ? undefined : "Choose an audio from your library",
         variant: "card",
       };
     case "notify":

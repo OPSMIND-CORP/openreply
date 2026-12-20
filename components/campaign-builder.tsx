@@ -88,6 +88,7 @@ const KIND_TITLE: Record<BlockKind, string> = {
   condition: "Condition",
   resource: "Resource",
   booking: "Booking",
+  audio: "Audio",
   notify: "Notify me",
   setResult: "Set result",
   ai: "AI (n8n)",

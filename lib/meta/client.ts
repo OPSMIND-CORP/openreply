@@ -388,6 +388,36 @@ export async function sendDirectMessage(
 }
 
 /**
+ * Sends an audio as an attachment. Meta downloads it from `url` (m4a, aac, wav or
+ * mp4, up to 25 MB), so the URL must be public for a while. The message id is
+ * recorded by handleResponse like every other send, so the echo is not mistaken
+ * for Manuel writing by hand.
+ */
+export async function sendDirectAudio(
+  accessToken: string,
+  instagramAccountId: string,
+  userId: string,
+  url: string
+): Promise<{ recipient_id: string; message_id: string }> {
+  const response = await fetch(
+    `${instagramGraphBase()}/${instagramAccountId}/messages`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        recipient: { id: userId },
+        message: { attachment: { type: "audio", payload: { url } } },
+      }),
+    }
+  );
+
+  return handleResponse(response);
+}
+
+/**
  * Send a direct message as a button template with up to 3 web_url buttons —
  * the reveal message plus tappable link buttons (cleaner than inline URLs).
  */

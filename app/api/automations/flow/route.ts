@@ -4,6 +4,7 @@ import { Prisma } from "@/app/generated/prisma/client";
 import { prisma } from "@/lib/db/client";
 import { parseDraftGraph, parseFlowGraph, type FlowGraph } from "@/lib/flows/graph";
 import { validateForPublish } from "@/lib/flows/validate";
+import { missingAudioBlocks } from "@/lib/audio/usage";
 import { PublishError, publishGraph, unlockCampaign } from "@/lib/flows/publish";
 import { canManageWorkspace, getCurrentWorkspaceContext } from "@/lib/workspace-access";
 
@@ -159,6 +160,16 @@ export async function PUT(request: NextRequest) {
         { status: 422 }
       );
     }
+  }
+
+  // An audio block must point to an audio of this workspace; otherwise every
+  // conversation would skip it silently.
+  const missingAudio = await missingAudioBlocks(loose, ctx.workspaceId);
+  if (missingAudio.length > 0) {
+    return NextResponse.json(
+      { success: false, error: missingAudio[0].message, errors: missingAudio },
+      { status: 422 }
+    );
   }
 
   let graph: FlowGraph;

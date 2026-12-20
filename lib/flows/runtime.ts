@@ -6,6 +6,7 @@ import {
   RateLimitError,
   TokenExpiredError,
   getUserFollowStatus,
+  sendDirectAudio,
   sendDirectMessage,
   sendDirectMessageWithButtons,
   sendDirectMessageWithQuickReplies,
@@ -53,10 +54,13 @@ import {
   turnId,
   writeAiDecision,
 } from "./ai-run";
+import { signedAudioUrl } from "@/lib/audio/sign";
 import { legacyTrackedLinks } from "./links";
 import { DEFAULT_FOLLOW_PROMPT } from "./walk";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** Longest transcript kept in the conversation text of an audio. */
+const AUDIO_TEXT_MAX = 600;
 const OPEN_STATUSES = ["ACTIVE", "WAITING", "PAUSED"] as const;
 /** The rescue fires an hour before Meta closes the 24 h window. */
 const RESCUE_AFTER_MS = 23 * 60 * 60 * 1000;
@@ -366,13 +370,31 @@ function buildEffects(
         if (done) return "sent";
       }
 
+      // What the conversation will show for this message. An audio is stored as
+      // [audio: …] so the AI block, which reads the conversation, knows what was said.
+      let claimText: string;
+      if (msg.kind === "audio") {
+        const audio = await prisma.audioAsset.findFirst({
+          where: { id: msg.audioId, workspaceId: row.workspaceId },
+          select: { name: true, transcript: true },
+        });
+        if (!audio) {
+          // Deleted or never uploaded: permanent, the flow takes its error exit and goes on.
+          console.error(`[Flow] Audio ${msg.audioId} not found for run ${row.id}`);
+          return "failed";
+        }
+        claimText = `[audio: ${(audio.transcript?.trim() || audio.name).slice(0, AUDIO_TEXT_MAX)}]`;
+      } else {
+        claimText = msg.text;
+      }
+
       // Claim (runId, nodeId, attempt) BEFORE calling Meta; a retry that finds
       // it with a mid does not resend.
       const kind = msg.kind === "legacyLinks" ? "link" : msg.kind;
       let claimed: { id: string; mid: string | null };
       try {
         claimed = await prisma.flowMessage.create({
-          data: { runId: row.id, direction: "OUT", nodeId, attempt, kind, text: msg.text },
+          data: { runId: row.id, direction: "OUT", nodeId, attempt, kind, text: claimText },
           select: { id: true, mid: true },
         });
       } catch (err) {
@@ -532,6 +554,8 @@ async function dispatch(
         return (await sendDirectMessage(accessToken, igId, to, body)).message_id;
       }
     }
+    case "audio":
+      return (await sendDirectAudio(accessToken, igId, to, signedAudioUrl(msg.audioId))).message_id;
     case "legacyLinks":
       await sendRevealDirectMessage(
         accessToken,
