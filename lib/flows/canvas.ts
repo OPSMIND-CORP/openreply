@@ -37,6 +37,25 @@ export type CanvasNodeData = {
   /** Extra chip text ("Also on DMs"). */
   extraChip?: string;
   variant?: "card" | "pill";
+  /** Reply choices shown as pills (message, question). */
+  choices?: string[];
+  /** Link buttons shown as pills (message, resource, booking). */
+  links?: string[];
+  /** Condition rules shown as chips. */
+  rules?: string[];
+  /** Notify block: the note Manuel will read. */
+  note?: string;
+  /** Set-result block: the tag it applies. */
+  tag?: string;
+  /** One line under the bubble ("Saves to sector"). */
+  caption?: string;
+  /** Free canvas only: the block's output ports. */
+  ports?: PortInfo[];
+  /** Free canvas only: publish errors for this block. */
+  errors?: string[];
+  /** Free canvas only: this resource is the one the video promised. */
+  promised?: boolean;
+  free?: boolean;
 };
 
 /** Values the canvas shows that are not stored in the graph. */
@@ -90,8 +109,79 @@ function clip(text: string | null | undefined): string {
 
 type Described = Pick<
   CanvasNodeData,
-  "title" | "summary" | "chips" | "bubble" | "buttons" | "meta" | "extraChip" | "variant"
+  | "title"
+  | "summary"
+  | "chips"
+  | "bubble"
+  | "buttons"
+  | "meta"
+  | "extraChip"
+  | "variant"
+  | "choices"
+  | "links"
+  | "rules"
+  | "note"
+  | "tag"
+  | "caption"
 >;
+
+/** One output of a block. `inline` ports sit on their own pill in the card body. */
+export type PortInfo = { id: string; label: string; inline?: boolean };
+
+const OP_LABEL = { equals: "=", contains: "contains", isSet: "is set", follows: "follows" } as const;
+
+export function ruleLabel(r: { field: string; op: keyof typeof OP_LABEL; value?: string }): string {
+  if (r.op === "follows") return "Follows the account";
+  if (r.op === "isSet") return `${r.field || "field"} is set`;
+  return `${r.field || "field"} ${OP_LABEL[r.op]} ${r.value ?? ""}`.trim();
+}
+
+/** The outputs a block offers on the free canvas, in the order they are drawn. */
+export function portsOf(node: FlowNode): PortInfo[] {
+  switch (node.type) {
+    case "end":
+      return [];
+    case "wait":
+      return [
+        { id: "next", label: "Then" },
+        { id: "windowClosed", label: "Window closed" },
+      ];
+    case "message":
+      return node.data.choices.length > 0
+        ? node.data.choices.map((c, i) => ({ id: `choice${i}`, label: c.label || `Choice ${i + 1}`, inline: true }))
+        : [{ id: "next", label: "Then" }];
+    case "question":
+      return [
+        ...(node.data.choices.length > 0
+          ? [
+              ...node.data.choices.map((c, i) => ({
+                id: `choice${i}`,
+                label: c.label || `Choice ${i + 1}`,
+                inline: true,
+              })),
+              { id: "other", label: "Other answer" },
+            ]
+          : [{ id: "answer", label: "Answered" }]),
+        { id: "noReply", label: "No reply" },
+      ];
+    case "condition":
+      return [
+        ...node.data.rules.map((r, i) => ({ id: `rule${i}`, label: ruleLabel(r), inline: true })),
+        { id: "else", label: "Otherwise" },
+      ];
+    default:
+      return [{ id: "next", label: "Then" }];
+  }
+}
+
+/** Drops outputs the block no longer offers (after choices or rules change). */
+export function normalizeOut(node: FlowNode): FlowNode {
+  const allowed = new Set(portsOf(node).map((p) => p.id));
+  const out = Object.fromEntries(
+    Object.entries(node.out as Record<string, string>).filter(([k]) => allowed.has(k))
+  );
+  return { ...node, out } as FlowNode;
+}
 
 function bubbleOf(text: string | null | undefined): string | undefined {
   const t = (text ?? "").trim();
@@ -167,19 +257,61 @@ function describe(node: FlowNode, extras: CanvasExtras): Described {
     case "end":
       return { title: "End", summary: "", variant: "pill" };
     case "message":
-      return { title: "Message", summary: clip(node.data.text), variant: "card" };
+      return {
+        title: "Message",
+        summary: clip(node.data.text),
+        bubble: bubbleOf(node.data.text) ?? "",
+        choices: node.data.choices.map((c) => c.label),
+        links: node.data.links.map((l) => l.label),
+        variant: "card",
+      };
     case "question":
-      return { title: "Question", summary: clip(node.data.text), variant: "card" };
+      return {
+        title: "Question",
+        summary: clip(node.data.text),
+        bubble: bubbleOf(node.data.text) ?? "",
+        choices: node.data.choices.map((c) => c.label),
+        caption: node.data.field ? `Saves the answer as "${node.data.field}"` : undefined,
+        variant: "card",
+      };
     case "condition":
-      return { title: "Condition", summary: `${node.data.rules.length} rule(s)`, variant: "card" };
+      return {
+        title: "Condition",
+        summary: `${node.data.rules.length} rule(s)`,
+        rules: node.data.rules.map(ruleLabel),
+        variant: "card",
+      };
     case "resource":
-      return { title: "Resource", summary: clip(node.data.text), variant: "card" };
+      return {
+        title: "Resource",
+        summary: clip(node.data.text),
+        bubble: bubbleOf(node.data.text) ?? "",
+        links: node.data.label ? [node.data.label] : [],
+        variant: "card",
+      };
     case "booking":
-      return { title: "Booking", summary: clip(node.data.text), variant: "card" };
+      return {
+        title: "Booking",
+        summary: clip(node.data.text),
+        bubble: bubbleOf(node.data.text) ?? "",
+        links: node.data.label ? [node.data.label] : [],
+        caption: node.data.setResult ? "Marks the lead as viable" : undefined,
+        variant: "card",
+      };
     case "notify":
-      return { title: "Notify me", summary: clip(node.data.note), variant: "card" };
+      return {
+        title: "Notify me",
+        summary: clip(node.data.note),
+        note: node.data.note.trim() || undefined,
+        variant: "card",
+      };
     case "setResult":
-      return { title: "Set result", summary: node.data.result, variant: "card" };
+      return {
+        title: "Set result",
+        summary: node.data.result,
+        tag: node.data.result === "viable" ? "Viable" : "Not viable",
+        variant: "card",
+      };
   }
 }
 
@@ -258,5 +390,121 @@ export function graphToCanvas(g: FlowGraph, extras: CanvasExtras = {}): {
     });
   }
 
+  return { nodes, edges };
+}
+
+
+// ─── Free canvas ────────────────────────────────────────────────────────────────
+
+/** Rough height of a free-canvas card, only used to space the automatic layout. */
+function freeHeight(node: FlowNode): number {
+  const d = describe(node, {});
+  if (d.variant === "pill") return 36;
+  const inline = portsOf(node).filter((p) => p.inline).length;
+  const footer = portsOf(node).filter((p) => !p.inline && p.id !== "next").length;
+  let h = estimateHeight({ ...d, buttons: undefined }) + 12;
+  h += 30 * inline;
+  if ((d.links?.length ?? 0) > 0) h += 34;
+  if (!inline && (d.choices?.length ?? 0) > 0) h += 34;
+  if (d.caption) h += 22;
+  if (d.note) h += 64;
+  if (d.tag) h += 36;
+  if (footer > 0) h += 26 * footer + 16;
+  return h;
+}
+
+/** Layers the graph by distance from the start; used for nodes with no saved position. */
+export function layoutGraph(g: FlowGraph): Record<string, { x: number; y: number }> {
+  const depth = new Map<string, number>([[g.start, 0]]);
+  const queue = [g.start];
+  while (queue.length) {
+    const id = queue.shift()!;
+    const node = g.nodes[id];
+    if (!node) continue;
+    for (const target of Object.values(node.out as Record<string, string>)) {
+      if (!depth.has(target) && g.nodes[target]) {
+        depth.set(target, depth.get(id)! + 1);
+        queue.push(target);
+      }
+    }
+  }
+  // Blocks not reachable from the trigger go in a last row.
+  const last = Math.max(0, ...depth.values()) + 1;
+  for (const id of Object.keys(g.nodes)) if (!depth.has(id)) depth.set(id, last);
+
+  const levels = new Map<number, string[]>();
+  for (const [id, d] of depth) levels.set(d, [...(levels.get(d) ?? []), id]);
+
+  const out: Record<string, { x: number; y: number }> = {};
+  let y = 0;
+  for (const d of [...levels.keys()].sort((a, b) => a - b)) {
+    const ids = levels.get(d)!;
+    const width = ids.length * CARD_WIDTH + (ids.length - 1) * 60;
+    let x = -width / 2;
+    let tallest = 0;
+    for (const id of ids) {
+      const node = g.nodes[id];
+      const pill = describe(node, {}).variant === "pill";
+      out[id] = { x: pill ? x + (CARD_WIDTH - PILL_WIDTH) / 2 : x, y };
+      x += CARD_WIDTH + 60;
+      tallest = Math.max(tallest, freeHeight(node));
+    }
+    y += tallest + NODE_GAP + 24;
+  }
+  return out;
+}
+
+/** Fills in the position of every block that has none. */
+export function withPositions(g: FlowGraph): FlowGraph {
+  if (Object.values(g.nodes).every((n) => n.position)) return g;
+  const auto = layoutGraph(g);
+  return {
+    ...g,
+    nodes: Object.fromEntries(
+      Object.entries(g.nodes).map(([id, n]) => [id, n.position ? n : { ...n, position: auto[id] }])
+    ),
+  };
+}
+
+/** Every block at its saved position and one arrow per connected output. */
+export function graphToFreeCanvas(
+  graph: FlowGraph,
+  opts: { errors?: Record<string, string[]>; extras?: CanvasExtras } = {}
+): { nodes: Node<CanvasNodeData>[]; edges: Edge[] } {
+  const g = withPositions(graph);
+  const nodes: Node<CanvasNodeData>[] = Object.entries(g.nodes).map(([nodeId, node]) => {
+    const described = describe(node, opts.extras ?? {});
+    return {
+      id: nodeId,
+      type: "block",
+      position: node.position ?? { x: 0, y: 0 },
+      deletable: node.type !== "trigger",
+      data: {
+        kind: node.type,
+        nodeId,
+        ...described,
+        removable: node.type !== "trigger",
+        ports: portsOf(node),
+        errors: opts.errors?.[nodeId],
+        promised: g.promisedResourceNodeId === nodeId,
+        free: true,
+      },
+    };
+  });
+
+  const edges: Edge[] = [];
+  for (const [nodeId, node] of Object.entries(g.nodes)) {
+    const labels = new Map(portsOf(node).map((p) => [p.id, p]));
+    for (const [port, target] of Object.entries(node.out as Record<string, string>)) {
+      const info = labels.get(port);
+      edges.push({
+        id: `${nodeId}:${port}`,
+        source: nodeId,
+        sourceHandle: port,
+        target,
+        label: info && port !== "next" && port !== "answer" ? info.label : undefined,
+      });
+    }
+  }
   return { nodes, edges };
 }

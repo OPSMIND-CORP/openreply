@@ -1,0 +1,138 @@
+import { normalizeOut } from "./canvas";
+import type { FlowGraph, FlowNode } from "./graph";
+
+/** Block types the free canvas lets you add. */
+export type AddableKind =
+  | "message"
+  | "question"
+  | "condition"
+  | "resource"
+  | "booking"
+  | "notify"
+  | "setResult"
+  | "wait"
+  | "end";
+
+/** A new block with example text the owner can edit. */
+export function newNode(kind: AddableKind): FlowNode {
+  return fresh(kind) as FlowNode;
+}
+
+// Outputs start unconnected; the editor reports them until the owner draws the arrows.
+function fresh(kind: AddableKind): unknown {
+  switch (kind) {
+    case "message":
+      return {
+        type: "message",
+        data: { text: "Hey {username}! Want me to send it over?", links: [], choices: [{ label: "Yes, send it" }] },
+        out: {},
+      };
+    case "question":
+      return {
+        type: "question",
+        data: { text: "What do you do?", field: "answer", choices: [], timeoutMinutes: 60 },
+        out: {},
+      };
+    case "condition":
+      return { type: "condition", data: { rules: [{ field: "answer", op: "isSet" }] }, out: {} };
+    case "resource":
+      return {
+        type: "resource",
+        data: { text: "Here you go", label: "Get it", url: "https://" },
+        out: {},
+      };
+    case "booking":
+      return {
+        type: "booking",
+        data: { text: "Pick a time that works for you", label: "Book a call", url: "https://" },
+        out: {},
+      };
+    case "notify":
+      return { type: "notify", data: { note: "This lead needs you" }, out: {} };
+    case "setResult":
+      return { type: "setResult", data: { result: "viable" }, out: {} };
+    case "wait":
+      return { type: "wait", data: { minutes: 10 }, out: {} };
+    case "end":
+      return { type: "end", data: {}, out: {} };
+  }
+}
+
+export function uniqueId(g: FlowGraph, kind: string): string {
+  let n = 1;
+  while (g.nodes[`${kind}_${n}`]) n++;
+  return `${kind}_${n}`;
+}
+
+export function addNode(
+  g: FlowGraph,
+  kind: AddableKind,
+  position: { x: number; y: number }
+): { graph: FlowGraph; id: string } {
+  const id = uniqueId(g, kind);
+  return {
+    id,
+    graph: { ...g, nodes: { ...g.nodes, [id]: { ...newNode(kind), position } } },
+  };
+}
+
+/** Removes a block and every arrow that pointed at it. */
+export function removeNode(g: FlowGraph, id: string): FlowGraph {
+  if (id === g.start) return g;
+  const nodes: Record<string, FlowNode> = {};
+  for (const [k, node] of Object.entries(g.nodes)) {
+    if (k === id) continue;
+    const out = Object.fromEntries(
+      Object.entries(node.out as Record<string, string>).filter(([, t]) => t !== id)
+    );
+    nodes[k] = { ...node, out } as FlowNode;
+  }
+  const next: FlowGraph = { ...g, nodes };
+  if (g.promisedResourceNodeId === id) delete next.promisedResourceNodeId;
+  return next;
+}
+
+export function connect(g: FlowGraph, source: string, port: string, target: string): FlowGraph {
+  const node = g.nodes[source];
+  if (!node || !g.nodes[target] || target === g.start) return g;
+  return {
+    ...g,
+    nodes: { ...g.nodes, [source]: { ...node, out: { ...node.out, [port]: target } } as FlowNode },
+  };
+}
+
+export function disconnect(g: FlowGraph, source: string, port: string): FlowGraph {
+  const node = g.nodes[source];
+  if (!node) return g;
+  const out = { ...(node.out as Record<string, string>) };
+  delete out[port];
+  return { ...g, nodes: { ...g.nodes, [source]: { ...node, out } as FlowNode } };
+}
+
+/**
+ * Replaces a block. `shift` tells which indexed outputs moved (a choice or rule
+ * was removed at that index) so the arrows of the ones after it follow them.
+ */
+export function updateNode(
+  g: FlowGraph,
+  id: string,
+  node: FlowNode,
+  shift?: { prefix: "choice" | "rule"; removedIndex: number }
+): FlowGraph {
+  let out = node.out as Record<string, string>;
+  if (shift) {
+    const re = new RegExp(`^${shift.prefix}(\\d+)$`);
+    out = {};
+    for (const [port, target] of Object.entries(node.out as Record<string, string>)) {
+      const m = port.match(re);
+      if (!m) out[port] = target;
+      else {
+        const i = Number(m[1]);
+        if (i < shift.removedIndex) out[port] = target;
+        else if (i > shift.removedIndex) out[`${shift.prefix}${i - 1}`] = target;
+      }
+    }
+  }
+  const next = normalizeOut({ ...node, out } as FlowNode);
+  return { ...g, nodes: { ...g.nodes, [id]: next } };
+}

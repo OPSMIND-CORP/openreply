@@ -246,3 +246,38 @@ export function parseFlowGraph(json: unknown): FlowGraph {
   }
   return graph;
 }
+
+// The editor saves work in progress, where some outputs are not connected yet.
+const looseNodes = nodeSchema.options.map((o) => o.extend({ out: ports, position }));
+const looseGraphSchema = z.object({
+  schema: z.literal(FLOW_SCHEMA),
+  start: z.string(),
+  nodes: z.record(
+    z.string(),
+    z.discriminatedUnion(
+      "type",
+      looseNodes as unknown as [(typeof looseNodes)[number], ...(typeof looseNodes)[number][]]
+    )
+  ),
+  promisedResourceNodeId: z.string().optional(),
+});
+
+/**
+ * Like parseFlowGraph but accepts blocks with unconnected required outputs
+ * (validateForPublish reports those). The result is only safe to run after it
+ * passed validateForPublish and parseFlowGraph.
+ */
+export function parseDraftGraph(json: unknown): FlowGraph {
+  const graph = looseGraphSchema.parse(json) as unknown as FlowGraph;
+  if (!graph.nodes[graph.start]) {
+    throw new Error(`Flow start "${graph.start}" does not exist`);
+  }
+  for (const [id, node] of Object.entries(graph.nodes)) {
+    for (const [port, target] of Object.entries(node.out as Record<string, string>)) {
+      if (!graph.nodes[target]) {
+        throw new Error(`Flow node "${id}" output "${port}" points to missing node "${target}"`);
+      }
+    }
+  }
+  return graph;
+}

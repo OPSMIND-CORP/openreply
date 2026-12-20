@@ -27,8 +27,15 @@ import LinksPanel from "@/components/flow/panels/links-panel";
 import FollowUpPanel from "@/components/flow/panels/followup-panel";
 import { Section } from "@/components/flow/panels/ui";
 import FlowCanvas from "@/components/flow/flow-canvas";
+import FreeFlowCanvas, { type PaletteKind } from "@/components/flow/free-canvas";
+import FreePanel from "@/components/flow/panels/free-panels";
 import { automationToGraph } from "@/lib/flows/convert";
-import type { BlockKind, OptionalBlock } from "@/lib/flows/canvas";
+import { withPositions, type BlockKind, type OptionalBlock } from "@/lib/flows/canvas";
+import type { FlowGraph, FlowNode, TriggerData } from "@/lib/flows/graph";
+import { validateForPublish, type PublishError } from "@/lib/flows/validate";
+import { addNode, connect, disconnect, removeNode, updateNode } from "@/lib/flows/edit";
+import { FLOW_TEMPLATES } from "@/lib/flows/templates";
+import { Unlock } from "lucide-react";
 import { BLOCK_META, CATEGORY_LABEL, IconTile } from "@/components/flow/block-meta";
 import { readCache, writeCache } from "@/lib/client-cache";
 import {
@@ -64,7 +71,26 @@ interface LoadedCampaign {
   isActive: boolean;
   instagramAccountId: string;
   trackedLinks?: { destinationUrl: string; label?: string | null }[];
+  /** Set once the campaign was unlocked: the graph drives it, not the form. */
+  activeFlowVersionId?: string | null;
 }
+
+const KIND_TITLE: Record<BlockKind, string> = {
+  trigger: "When someone comments",
+  opening: "Opening DM",
+  followGate: "Follow to unlock",
+  links: "Send link",
+  wait: "Wait",
+  text: "Follow-up",
+  end: "End",
+  message: "Message",
+  question: "Question",
+  condition: "Condition",
+  resource: "Resource",
+  booking: "Booking",
+  notify: "Notify me",
+  setResult: "Set result",
+};
 
 interface CampaignBuilderProps {
   mode: "new" | "edit";
@@ -134,6 +160,17 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
   const [followUpMessage, setFollowUpMessage] = useState("");
   const [followUpDelayMinutes, setFollowUpDelayMinutes] = useState(0);
 
+  // Unlocked campaigns are edited as a free graph (see "Unlock all blocks").
+  const [unlocked, setUnlocked] = useState(false);
+  const [freeGraph, setFreeGraph] = useState<FlowGraph | null>(null);
+  const [flowVersion, setFlowVersion] = useState<number | null>(null);
+  const [hasDraft, setHasDraft] = useState(false);
+  const [flowBusy, setFlowBusy] = useState<null | "draft" | "publish" | "unlock">(null);
+  const [flowNotice, setFlowNotice] = useState<string | null>(null);
+  const [trackedLinksForPanel, setTrackedLinksForPanel] = useState<
+    { destinationUrl: string; label?: string | null }[] | null
+  >(null);
+
   const [previewTab, setPreviewTab] = useState<PreviewTab>("dm");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>("trigger");
   const [sideTab, setSideTab] = useState<"block" | "preview">("block");
@@ -189,6 +226,62 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
       publicReplyEnabled, publicReplyMessages,
     ]
   );
+
+  // Unlocked: the trigger block still edits the same form state; every other
+  // block lives in freeGraph. Fields the form does not own come from the graph.
+  const displayGraph = useMemo<FlowGraph | null>(() => {
+    if (!unlocked || !freeGraph) return null;
+    const current = freeGraph.nodes[freeGraph.start];
+    if (current?.type !== "trigger") return freeGraph;
+    const fromForm = graph.nodes.trigger;
+    if (fromForm?.type !== "trigger") return freeGraph;
+    const data: TriggerData = { ...fromForm.data, wholeWordMatch: current.data.wholeWordMatch };
+    return {
+      ...freeGraph,
+      nodes: { ...freeGraph.nodes, [freeGraph.start]: { ...current, data } },
+    };
+  }, [unlocked, freeGraph, graph]);
+
+  const flowErrors = useMemo(() => {
+    if (!displayGraph) return { byNode: {} as Record<string, string[]>, all: [] as PublishError[] };
+    const res = validateForPublish(displayGraph);
+    const all = res.ok ? [] : res.errors;
+    const byNode: Record<string, string[]> = {};
+    for (const e of all) if (e.nodeId) (byNode[e.nodeId] ??= []).push(e.message);
+    return { byNode, all };
+  }, [displayGraph]);
+
+  const applyTriggerToForm = useCallback((t: TriggerData) => {
+    setTriggerScope(t.matchAnyPost ? "any" : t.pendingNextReel ? "next" : "specific");
+    setPostId(t.postId);
+    setMatchMode(t.matchAnyWord ? "any" : "specific");
+    setKeywordText(t.keywords.join(", "));
+    setDmTriggerEnabled(t.dmTriggerEnabled);
+    setPublicReplyEnabled(t.publicReply.enabled);
+    setPublicReplyMessages(t.publicReply.messages.length ? t.publicReply.messages : [""]);
+  }, []);
+
+  const editFree = useCallback((fn: (g: FlowGraph) => FlowGraph) => {
+    setFreeGraph((g) => (g ? fn(g) : g));
+    setFlowNotice(null);
+  }, []);
+
+  const handleFreeAdd = useCallback(
+    (kind: PaletteKind, position: { x: number; y: number }) => {
+      if (!freeGraph) return;
+      const added = addNode(freeGraph, kind, position);
+      setFreeGraph(added.graph);
+      setSelectedNodeId(added.id);
+      setSideTab("block");
+      setFlowNotice(null);
+    },
+    [freeGraph]
+  );
+
+  const handleFreeRemove = useCallback((nodeId: string) => {
+    editFree((g) => removeNode(g, nodeId));
+    setSelectedNodeId((cur) => (cur === nodeId ? "trigger" : cur));
+  }, [editFree]);
 
   // Adding turns an option on (filling example texts only when empty); removing
   // turns it off without clearing any text, like the form's toggles.
@@ -308,6 +401,7 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
         setDmMessage(c.dmMessage);
         setLinkButtonLabel(c.linkButtonLabel ?? "Open link");
         setIsActive(c.isActive);
+        setTrackedLinksForPanel(c.trackedLinks ?? null);
         const link = c.trackedLinks?.[0]?.destinationUrl ?? "";
         setTrackedDestinationUrl(link);
         setLinkOpen(Boolean(link));
@@ -323,10 +417,25 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
         setFollowUpEnabled(c.followUpEnabled ?? false);
         setFollowUpMessage(c.followUpMessage ?? "");
         setFollowUpDelayMinutes(c.followUpDelayMinutes ?? 0);
+        if (!c.activeFlowVersionId) return;
+        // Unlocked campaign: load its graph (the draft, if there is one).
+        return fetch(`/api/automations/flow?id=${campaignId}`, { cache: "no-store" })
+          .then((r) => r.json())
+          .then((flow) => {
+            if (!flow.success || !flow.data.unlocked) return;
+            const g: FlowGraph | null = flow.data.draft ?? flow.data.published;
+            if (!g) return;
+            setFreeGraph(withPositions(g));
+            setUnlocked(true);
+            setFlowVersion(flow.data.version);
+            setHasDraft(Boolean(flow.data.draft));
+            const trig = g.nodes[g.start];
+            if (flow.data.draft && trig?.type === "trigger") applyTriggerToForm(trig.data);
+          });
       })
       .catch(() => setNotFound(true))
       .finally(() => setLoading(false));
-  }, [mode, campaignId]);
+  }, [mode, campaignId, applyTriggerToForm]);
 
   // Track which posts on the selected account are already assigned to an
   // automation, so the picker can highlight them. The campaign being edited is
@@ -418,21 +527,20 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
     setDmMessage((cur) => (cur.includes("{link}") ? cur : `${cur.trim()} {link}`.trim()));
   }
 
-  async function handleSubmit(activeValue: boolean) {
-    setError(null);
-
-    if (!selectedAccountId) return setError("Connect an Instagram account first.");
+  function formProblem(): string | null {
+    if (!selectedAccountId) return "Connect an Instagram account first.";
     if (triggerScope === "specific" && !postId)
-      return setError("Pick a post or reel to trigger the campaign.");
+      return "Pick a post or reel to trigger the campaign.";
     if (matchMode === "specific" && keywords.length === 0)
-      return setError("Add at least one keyword, or switch to any word.");
-    if (!dmMessage.trim()) return setError("Add the DM with the link.");
+      return "Add at least one keyword, or switch to any word.";
+    if (!dmMessage.trim()) return "Add the DM with the link.";
     if (openingDmEnabled && (!openingDmMessage.trim() || !openingDmButtonLabel.trim()))
-      return setError("Your opening DM needs a message and a button label.");
+      return "Your opening DM needs a message and a button label.";
+    return null;
+  }
 
-    setSaving(true);
-
-    const payload = {
+  function buildPayload(activeValue: boolean) {
+    return {
       name: name.trim() || `Campaign for @${username}`,
       instagramAccountId: selectedAccountId,
       postId: triggerScope === "specific" ? postId : null,
@@ -464,6 +572,17 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
       followUpDelayMinutes: followUpEnabled ? followUpDelayMinutes : 0,
       isActive: activeValue,
     };
+  }
+
+  async function handleSubmit(activeValue: boolean) {
+    setError(null);
+
+    const problem = formProblem();
+    if (problem) return setError(problem);
+
+    setSaving(true);
+
+    const payload = buildPayload(activeValue);
 
     try {
       const res =
@@ -537,6 +656,131 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
     } finally {
       setSaving(false);
     }
+  }
+
+  // ── Unlocked campaigns ────────────────────────────────────────────────────────
+
+  async function postJson(url: string, method: string, body: unknown) {
+    const res = await fetch(url, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return res.json();
+  }
+
+  /** Converts the campaign to a graph campaign. The form stops being available for it. */
+  async function unlockAll() {
+    if (!campaignId) return;
+    setError(null);
+    const problem = formProblem();
+    if (problem) return setError(problem);
+    if (
+      !confirm(
+        "Unlock all blocks? Your campaign keeps working exactly as it does now, but from here you edit it on the canvas and the form view is no longer available for it."
+      )
+    ) {
+      return;
+    }
+    setFlowBusy("unlock");
+    try {
+      // Save the form first so the graph starts from what you see.
+      const saved = await postJson(`/api/automations?id=${campaignId}`, "PATCH", buildPayload(isActive));
+      if (!saved.success) return setError(saved.error ?? "Could not save the campaign");
+      const res = await postJson(`/api/automations/flow?id=${campaignId}`, "POST", { action: "unlock" });
+      if (!res.success) return setError(res.error ?? "Could not unlock the campaign");
+      setFreeGraph(withPositions(res.data.graph));
+      setUnlocked(true);
+      setFlowVersion(1);
+      setHasDraft(false);
+      setSelectedNodeId("trigger");
+      setFlowNotice("Unlocked. Add blocks from the palette and draw arrows between the dots.");
+      router.replace(pathname);
+    } catch {
+      setError("Could not unlock the campaign");
+    } finally {
+      setFlowBusy(null);
+    }
+  }
+
+  async function saveFlow(kind: "draft" | "publish") {
+    if (!campaignId || !displayGraph) return;
+    setError(null);
+    setFlowNotice(null);
+    if (kind === "publish") {
+      if (!selectedAccountId) return setError("Connect an Instagram account first.");
+      if (flowErrors.all.length > 0) {
+        const first = flowErrors.all.find((e) => e.nodeId);
+        if (first?.nodeId) {
+          setSelectedNodeId(first.nodeId);
+          setSideTab("block");
+        }
+        return setError(
+          `Fix ${flowErrors.all.length} problem${flowErrors.all.length === 1 ? "" : "s"} before publishing.`
+        );
+      }
+    }
+    setFlowBusy(kind);
+    try {
+      const nameRes = await postJson(`/api/automations?id=${campaignId}`, "PATCH", {
+        name: name.trim() || `Campaign for @${username}`,
+      });
+      if (!nameRes.success) return setError(nameRes.error ?? "Could not save the campaign");
+      const res =
+        kind === "publish"
+          ? await postJson(`/api/automations/flow?id=${campaignId}`, "PUT", {
+              graph: displayGraph,
+              postUrl: triggerScope === "specific" ? postUrl : null,
+            })
+          : await postJson(`/api/automations/flow?id=${campaignId}`, "POST", {
+              action: "draft",
+              graph: displayGraph,
+            });
+      if (!res.success) {
+        return setError(
+          res.errors?.length ? `The server found ${res.errors.length} problem(s) in the flow.` : res.error ?? "Could not save"
+        );
+      }
+      if (kind === "publish") {
+        setFreeGraph(withPositions(res.data.graph));
+        setFlowVersion(res.data.version);
+        setHasDraft(false);
+        setFlowNotice(`Published as version ${res.data.version}. New conversations use it right away.`);
+      } else {
+        setHasDraft(true);
+        setFlowNotice("Draft saved. The published version keeps running until you publish.");
+      }
+    } catch {
+      setError("Could not save the flow");
+    } finally {
+      setFlowBusy(null);
+    }
+  }
+
+  /** Stop / Go Live for an unlocked campaign: only the switch, never the old form fields. */
+  async function setActiveOnly(value: boolean) {
+    if (!campaignId) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await postJson(`/api/automations?id=${campaignId}`, "PATCH", { isActive: value });
+      if (res.success) setIsActive(value);
+      else setError(res.error ?? "Could not update the campaign");
+    } catch {
+      setError("Could not update the campaign");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function applyTemplate(id: string) {
+    const tpl = FLOW_TEMPLATES.find((t) => t.id === id);
+    const trig = displayGraph?.nodes[displayGraph.start];
+    if (!tpl || trig?.type !== "trigger") return;
+    if (!confirm(`Replace every block after the trigger with the "${tpl.label}" template?`)) return;
+    setFreeGraph(withPositions(tpl.build(trig.data)));
+    setSelectedNodeId("trigger");
+    setFlowNotice("Template applied. Edit the texts and links, then publish.");
   }
 
   // Skip the current imported row without saving a campaign for it, advancing
@@ -731,18 +975,35 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
     followup: "text",
     end: "end",
   };
-  const selectedKind = NODE_KIND[selectedNodeId ?? "trigger"] ?? "trigger";
-  const selectedTitle = (
-    {
-      trigger: "When someone comments",
-      opening: "Opening DM",
-      followGate: "Follow to unlock",
-      links: "Send link",
-      wait: "Wait",
-      text: "Follow-up",
-      end: "End",
-    } as Partial<Record<BlockKind, string>>
-  )[selectedKind] ?? "Block";
+  const freeNode: FlowNode | undefined = displayGraph?.nodes[selectedNodeId ?? "trigger"];
+  const selectedKind: BlockKind = unlocked
+    ? (freeNode?.type ?? "trigger")
+    : (NODE_KIND[selectedNodeId ?? "trigger"] ?? "trigger");
+  const selectedTitle = KIND_TITLE[selectedKind] ?? "Block";
+
+  const freeBlockPanel =
+    unlocked && freeGraph && freeNode ? (
+      freeNode.type === "trigger" ? (
+        triggerPanel
+      ) : (
+        <FreePanel
+          node={freeNode}
+          isPromised={freeGraph.promisedResourceNodeId === selectedNodeId}
+          onPromisedChange={(on) =>
+            editFree((g) => {
+              const next = { ...g };
+              if (on) next.promisedResourceNodeId = selectedNodeId!;
+              else if (g.promisedResourceNodeId === selectedNodeId) delete next.promisedResourceNodeId;
+              return next;
+            })
+          }
+          onChange={(node, shift) => editFree((g) => updateNode(g, selectedNodeId!, node, shift))}
+          onRemove={() => handleFreeRemove(selectedNodeId!)}
+          campaignLinks={(trackedLinksForPanel ?? []).slice(0, 2).map((l) => ({ label: l.label ?? "Link", url: l.destinationUrl }))}
+          errors={flowErrors.byNode[selectedNodeId!] ?? []}
+        />
+      )
+    ) : null;
 
   const viewHref = formView ? pathname : `${pathname}?vista=formulario`;
 
@@ -781,13 +1042,34 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
           )}
         </div>
         <div className="ml-auto flex items-center gap-2">
-          <Link
-            href={viewHref}
-            replace
-            className="mr-1 text-xs text-muted underline-offset-2 hover:text-foreground hover:underline"
-          >
-            {formView ? "View as canvas" : "View as form"}
-          </Link>
+          {unlocked ? (
+            <span className="mr-1 text-xs text-muted">
+              {flowVersion ? `Published v${flowVersion}` : "Not published"}
+              {hasDraft ? " · draft saved" : ""}
+            </span>
+          ) : (
+            <>
+              {mode === "edit" && !formView && (
+                <button
+                  type="button"
+                  onClick={unlockAll}
+                  disabled={flowBusy !== null || saving}
+                  title="Edit this campaign as a free canvas with every block"
+                  className="mr-1 inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-2 text-sm font-medium text-foreground hover:border-accent hover:text-accent disabled:opacity-50"
+                >
+                  <Unlock className="h-4 w-4" />
+                  {flowBusy === "unlock" ? "Unlocking..." : "Unlock all blocks"}
+                </button>
+              )}
+              <Link
+                href={viewHref}
+                replace
+                className="mr-1 text-xs text-muted underline-offset-2 hover:text-foreground hover:underline"
+              >
+                {formView ? "View as canvas" : "View as form"}
+              </Link>
+            </>
+          )}
           {importQueue && (
             <button
               type="button"
@@ -802,7 +1084,7 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
             (isActive ? (
               <button
                 type="button"
-                onClick={() => handleSubmit(false)}
+                onClick={() => (unlocked ? setActiveOnly(false) : handleSubmit(false))}
                 disabled={saving}
                 className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-muted hover:text-foreground disabled:opacity-50"
               >
@@ -811,21 +1093,42 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
             ) : (
               <button
                 type="button"
-                onClick={() => handleSubmit(true)}
+                onClick={() => (unlocked ? setActiveOnly(true) : handleSubmit(true))}
                 disabled={saving}
                 className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-muted hover:text-foreground disabled:opacity-50"
               >
                 Go Live
               </button>
             ))}
-          <button
-            type="button"
-            onClick={() => handleSubmit(mode === "new" ? true : isActive)}
-            disabled={saving}
-            className="rounded-lg bg-accent px-5 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50"
-          >
-            {saving ? "Saving…" : mode === "new" ? "Go Live" : "Save changes"}
-          </button>
+          {unlocked ? (
+            <>
+              <button
+                type="button"
+                onClick={() => saveFlow("draft")}
+                disabled={flowBusy !== null}
+                className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground hover:border-border-hover disabled:opacity-50"
+              >
+                {flowBusy === "draft" ? "Saving..." : "Save draft"}
+              </button>
+              <button
+                type="button"
+                onClick={() => saveFlow("publish")}
+                disabled={flowBusy !== null}
+                className="rounded-lg bg-accent px-5 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+              >
+                {flowBusy === "publish" ? "Publishing..." : "Publish"}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => handleSubmit(mode === "new" ? true : isActive)}
+              disabled={saving}
+              className="rounded-lg bg-accent px-5 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+            >
+              {saving ? "Saving…" : mode === "new" ? "Go Live" : "Save changes"}
+            </button>
+          )}
         </div>
       </div>
 
@@ -835,7 +1138,98 @@ function CampaignBuilderInner({ mode, campaignId }: CampaignBuilderProps) {
         </div>
       )}
 
-      {formView ? (
+      {flowNotice && (
+        <div className="rounded border border-success/30 bg-success/10 p-3 text-sm text-success">
+          {flowNotice}
+        </div>
+      )}
+
+      {unlocked && freeGraph && displayGraph ? (
+        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_380px] lg:gap-8">
+          <div className="min-w-0 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-muted">
+                Drag a block to move it. Drag from a dot to another block to connect them; select an
+                arrow and press Backspace to remove it.
+              </p>
+              <select
+                value=""
+                onChange={(e) => e.target.value && applyTemplate(e.target.value)}
+                aria-label="Start from a template"
+                className="rounded-lg border border-border bg-surface px-3 py-1.5 text-sm text-foreground"
+              >
+                <option value="">Start from a template...</option>
+                {FLOW_TEMPLATES.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <FreeFlowCanvas
+              graph={displayGraph}
+              errors={flowErrors.byNode}
+              selectedNodeId={selectedNodeId}
+              onSelect={(id) => {
+                setSelectedNodeId(id);
+                setSideTab("block");
+              }}
+              onConnect={(src, port, target) => editFree((g) => connect(g, src, port, target))}
+              onDisconnect={(src, port) => editFree((g) => disconnect(g, src, port))}
+              onMove={(id, position) =>
+                setFreeGraph((g) =>
+                  g && g.nodes[id] ? { ...g, nodes: { ...g.nodes, [id]: { ...g.nodes[id], position } as FlowNode } } : g
+                )
+              }
+              onAdd={handleFreeAdd}
+              onRemove={handleFreeRemove}
+              extras={canvasExtras}
+            />
+            {flowErrors.all.length > 0 ? (
+              <div className="rounded-lg border border-error/20 bg-error/5 p-4">
+                <p className="mb-2 text-sm font-semibold text-error">
+                  {flowErrors.all.length} thing{flowErrors.all.length === 1 ? "" : "s"} to fix before publishing
+                </p>
+                <ul className="space-y-1 text-sm">
+                  {flowErrors.all.map((e, i) => (
+                    <li key={i}>
+                      {e.nodeId ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedNodeId(e.nodeId!);
+                            setSideTab("block");
+                          }}
+                          className="text-left text-error underline-offset-2 hover:underline"
+                        >
+                          <span className="font-medium">{KIND_TITLE[displayGraph.nodes[e.nodeId]?.type ?? "end"]}:</span>{" "}
+                          {e.message}
+                        </button>
+                      ) : (
+                        <span className="text-error">{e.message}</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <p className="text-sm text-success">The flow is ready to publish.</p>
+            )}
+          </div>
+          <div className="min-w-0 space-y-4">
+            <div className="flex items-center gap-2.5 border-b border-border pb-3">
+              <IconTile kind={selectedKind} />
+              <div className="min-w-0">
+                <p className="text-[10px] font-semibold uppercase leading-3 tracking-wider text-muted">
+                  {CATEGORY_LABEL[BLOCK_META[selectedKind].category]}
+                </p>
+                <p className="truncate text-sm font-semibold text-foreground">{selectedTitle}</p>
+              </div>
+            </div>
+            {freeBlockPanel}
+          </div>
+        </div>
+      ) : formView ? (
         /* min-w-0 on the cells: a grid item defaults to min-width:auto, so a
            long string widens the whole page instead of wrapping. */
         <div className="grid gap-6 lg:grid-cols-[300px_1fr] lg:gap-8">

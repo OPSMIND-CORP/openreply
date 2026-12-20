@@ -26,7 +26,7 @@ export default function OpeningPanel(p: OpeningPanelProps) {
           <textarea
             value={p.message}
             onChange={(e) => p.onMessageChange(e.target.value)}
-            placeholder="Hey there! I'm so happy you're here 😊"
+            placeholder="Hey there! I'm so happy you're here"
             rows={3}
             className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-foreground placeholder:text-zinc-500 focus:border-accent/40 focus:outline-none resize-none"
             maxLength={1000}

@@ -4,6 +4,7 @@ import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
 import { ExternalLink, Globe, UserCheck, X } from "lucide-react";
 import type { CanvasNodeData } from "@/lib/flows/canvas";
 import { BLOCK_META, CATEGORY_LABEL, IconTile } from "./block-meta";
+import FreeBlock from "./free-block";
 
 export type BlockNodeData = CanvasNodeData & {
   selected: boolean;
@@ -54,6 +55,7 @@ function Pill({ data }: { data: BlockNodeData }) {
 }
 
 export default function BlockNode({ data }: NodeProps<BlockFlowNode>) {
+  if (data.free) return <FreeBlock data={data} />;
   if (data.variant === "pill") return <Pill data={data} />;
   const { category } = BLOCK_META[data.kind];
   const isTrigger = data.kind === "trigger";
