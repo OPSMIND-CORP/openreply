@@ -7,10 +7,14 @@ import { assertPublicHttpsUrl, isPrivateAddress, UnsafeUrlError } from "./ssrf";
 
 export const NOTIFY_TIMEOUT_MS = 10_000;
 export const SIGNATURE_HEADER = "X-OpenReply-Signature";
+export const TIMESTAMP_HEADER = "X-OpenReply-Timestamp";
 
-/** `sha256=<hex hmac of the exact body>`, so the receiver can verify what it got. */
-export function signBody(secret: string, body: string): string {
-  return `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+/**
+ * `sha256=<hex hmac of "<timestamp>.<body>">`. The timestamp (unix seconds) travels in
+ * X-OpenReply-Timestamp so the receiver can reject replays.
+ */
+export function signBody(secret: string, timestamp: string, body: string): string {
+  return `sha256=${createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex")}`;
 }
 
 export type NotifyPayload = {
@@ -30,7 +34,7 @@ export type NotifyPayload = {
  * (inside lookup), so a host that changes its DNS answer after the check can't
  * slip to an internal address. Redirects are not followed.
  */
-function postJson(url: URL, body: string, signature: string): Promise<number> {
+function postJson(url: URL, body: string, signature: string, timestamp: string): Promise<number> {
   return new Promise((resolve, reject) => {
     const req = request(
       url,
@@ -41,6 +45,7 @@ function postJson(url: URL, body: string, signature: string): Promise<number> {
           "Content-Type": "application/json",
           "Content-Length": Buffer.byteLength(body),
           [SIGNATURE_HEADER]: signature,
+          [TIMESTAMP_HEADER]: timestamp,
         },
         lookup: (hostname, options, callback) => {
           dnsLookup(hostname, { ...options, all: true }, (err, addresses) => {
@@ -86,8 +91,9 @@ export async function sendNotification(
     try {
       const url = await assertPublicHttpsUrl(ws.notifyWebhookUrl);
       const body = JSON.stringify(payload);
-      const signature = signBody(decryptToken(ws.notifySecret), body);
-      const status = await (deps.post ?? postJson)(url, body, signature);
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = signBody(decryptToken(ws.notifySecret), timestamp, body);
+      const status = await (deps.post ?? postJson)(url, body, signature, timestamp);
       if (status < 200 || status >= 300) throw new Error(`The webhook answered ${status}`);
     } catch (err) {
       await prisma.operationalEvent.create({

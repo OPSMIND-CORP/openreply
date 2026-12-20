@@ -38,6 +38,7 @@ import { loadFlowVersion, type LoadedFlow } from "./store";
 import type { FlowGraph, FlowNode } from "./graph";
 import { upsertLead } from "./leads";
 import { sendNotification } from "./notify";
+import { legacyTrackedLinks } from "./links";
 import { DEFAULT_FOLLOW_PROMPT } from "./walk";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -107,7 +108,7 @@ async function loadRunRow(runId: string) {
         include: {
           instagramAccount: true,
           trackedLinks: {
-            select: { slug: true, label: true, destinationUrl: true },
+            select: { id: true, slug: true, label: true, destinationUrl: true },
             orderBy: { createdAt: "asc" },
           },
         },
@@ -279,7 +280,7 @@ function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null)
       if (!accessToken) return "failed";
       const name = await leadName();
       try {
-        const mid = await dispatch(accessToken, igId, row, msg, graph.nodes[nodeId], name);
+        const mid = await dispatch(accessToken, graph, igId, row, msg, graph.nodes[nodeId], name);
         if (mid) await prisma.flowMessage.update({ where: { id: claimed.id }, data: { mid } });
         return "sent";
       } catch (err) {
@@ -375,6 +376,7 @@ function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null)
 
 async function dispatch(
   accessToken: string,
+  graph: FlowGraph,
   igId: string,
   row: RunRow,
   msg: OutboundMessage,
@@ -419,7 +421,10 @@ async function dispatch(
     case "legacyLinks":
       await sendRevealDirectMessage(
         accessToken,
-        row.automation,
+        {
+          ...row.automation,
+          trackedLinks: legacyTrackedLinks(row.automation.trackedLinks, graph, node),
+        },
         msg.text,
         msg.linkButtonLabel,
         to,

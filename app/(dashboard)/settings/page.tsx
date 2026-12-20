@@ -91,8 +91,9 @@ function NotifySection() {
       <p className="mb-6 text-xs text-muted">
         When a flow reaches a &ldquo;Notify me&rdquo; block, OpenReply sends the lead and the
         conversation as JSON to this URL. Each request carries an{" "}
-        <code>X-OpenReply-Signature</code> header: <code>sha256=</code> plus the HMAC-SHA256 of the
-        body, using the secret below.
+        <code>X-OpenReply-Timestamp</code> (unix seconds) header and an{" "}
+        <code>X-OpenReply-Signature</code> header: <code>sha256=</code> plus the HMAC-SHA256 of{" "}
+        <code>{"<timestamp>.<body>"}</code>, using the secret below. Reject old timestamps to avoid replays.
       </p>
       <div className="space-y-3">
         <label className="block text-sm font-medium text-foreground" htmlFor="notify-url">

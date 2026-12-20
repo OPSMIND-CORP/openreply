@@ -77,12 +77,18 @@ export async function publishGraph(
         if (links.length === 0) continue;
         const resolved: Link[] = [];
         for (const link of links) {
-          const existing = link.trackedLinkId
+          let existing = link.trackedLinkId
             ? await tx.trackedLink.findFirst({
                 where: { id: link.trackedLinkId, automationId: automation.id },
                 select: { id: true, destinationUrl: true, label: true },
               })
             : null;
+          // A link that already has clicks keeps its URL: changing it would
+          // rewrite history. A new URL gets a new tracked link instead.
+          if (existing && existing.destinationUrl !== link.url) {
+            const clicks = await tx.linkClick.count({ where: { trackedLinkId: existing.id } });
+            if (clicks > 0) existing = null;
+          }
           if (existing) {
             if (existing.destinationUrl !== link.url || existing.label !== link.label) {
               await tx.trackedLink.update({
@@ -165,8 +171,25 @@ export async function publishGraph(
 export async function unlockCampaign(
   automation: Partial<ConvertibleAutomation> & { id: string }
 ): Promise<{ versionId: string; graph: FlowGraph }> {
-  const graph = withPositions(automationToGraph(automation));
+  const base = automationToGraph(automation);
   return prisma.$transaction(async (tx) => {
+    // The "links" block keeps sending exactly the campaign's original links.
+    const original = await tx.trackedLink.findMany({
+      where: { automationId: automation.id },
+      orderBy: { createdAt: "asc" },
+      select: { id: true },
+    });
+    const graph = withPositions({
+      ...base,
+      nodes: Object.fromEntries(
+        Object.entries(base.nodes).map(([id, n]) => [
+          id,
+          n.type === "links"
+            ? { ...n, data: { ...n.data, trackedLinkIds: original.map((l) => l.id) } }
+            : n,
+        ])
+      ),
+    });
     const version = await nextVersion(tx, automation.id);
     const created = await tx.flowVersion.create({
       data: {

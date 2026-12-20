@@ -397,6 +397,7 @@ describe("DM Worker — Full Pipeline", () => {
           select: {
             slug: true,
             label: true,
+            id: true,
             destinationUrl: true,
           },
           orderBy: { createdAt: "asc" },

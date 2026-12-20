@@ -26,7 +26,12 @@ type NodeBody =
     }
   | {
       type: "links";
-      data: { text: string; linkButtonLabel: string | null };
+      data: {
+        text: string;
+        linkButtonLabel: string | null;
+        /** The campaign's original tracked links, in send order (set when unlocked). */
+        trackedLinkIds?: string[];
+      };
       out: { next: NodeId };
     }
   | {
@@ -144,7 +149,11 @@ const nodeSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("links"),
-    data: z.object({ text: z.string(), linkButtonLabel: z.string().nullable() }),
+    data: z.object({
+      text: z.string(),
+      linkButtonLabel: z.string().nullable(),
+      trackedLinkIds: z.array(z.string()).optional(),
+    }),
     out: next,
   }),
   z.object({

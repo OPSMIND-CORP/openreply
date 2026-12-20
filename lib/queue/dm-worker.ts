@@ -1,4 +1,5 @@
 import { Worker, type Job } from "bullmq";
+import { legacyTrackedLinks } from "@/lib/flows/links";
 import {
   getDMQueue,
   getRedisConnection,
@@ -228,6 +229,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       workspace: true,
       trackedLinks: {
         select: {
+          id: true,
           slug: true,
           label: true,
           destinationUrl: true,
@@ -256,6 +258,9 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     // before any pacing or usage logic so it adds nothing between claiming
     // the send slot and sending. Never throws.
     const flow = await loadActiveFlow(automation);
+    if (automation.activeFlowVersionId) {
+      automation.trackedLinks = legacyTrackedLinks(automation.trackedLinks, flow.graph);
+    }
 
     const existingLog = await prisma.dmLog.findUnique({
       where: {
@@ -906,7 +911,7 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
       instagramAccount: true,
       workspace: true,
       trackedLinks: {
-        select: { slug: true, label: true, destinationUrl: true },
+        select: { id: true, slug: true, label: true, destinationUrl: true },
         orderBy: { createdAt: "asc" },
       },
     },
@@ -1223,7 +1228,7 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
       instagramAccount: true,
       workspace: true,
       trackedLinks: {
-        select: { slug: true, label: true, destinationUrl: true },
+        select: { id: true, slug: true, label: true, destinationUrl: true },
         orderBy: { createdAt: "asc" },
       },
     },
@@ -1340,6 +1345,9 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
     // the user has already claimed to follow; here it would hand the link to
     // anyone whose status the API happens not to resolve.
     const flow = await loadActiveFlow(automation);
+    if (automation.activeFlowVersionId) {
+      automation.trackedLinks = legacyTrackedLinks(automation.trackedLinks, flow.graph);
+    }
 
     // Campaigns with their own graph: the first block goes out as a DM through
     // the engine's runtime; someone with a conversation already open is not restarted.

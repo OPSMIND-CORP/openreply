@@ -38,11 +38,20 @@ describe("notify webhook: SSRF guard", () => {
       "fd00::1",
       "::ffff:127.0.0.1",
       "::ffff:7f00:1",
+      "::7f00:1",
+      "::127.0.0.1",
+      "64:ff9b::7f00:1",
+      "64:ff9b::a9fe:a9fe",
+      "2002:7f00:1::1",
+      "2002:c0a8:101::",
+      "2001:0:4136:e378:8000:63bf:3fff:fdd2",
     ]) {
       expect(isPrivateAddress(ip), ip).toBe(true);
     }
     expect(isPrivateAddress("93.184.216.34")).toBe(false);
     expect(isPrivateAddress("2606:2800:220:1:248:1893:25c8:1946")).toBe(false);
+    expect(isPrivateAddress("64:ff9b::5db8:d822")).toBe(false);
+    expect(isPrivateAddress("2002:5db8:d822::1")).toBe(false);
   });
 
   it("only accepts https and checks every resolved address", async () => {
@@ -72,8 +81,8 @@ describe("notify webhook: signature and delivery", () => {
 
   it("signs the exact body with HMAC-SHA256", () => {
     const body = JSON.stringify(payload);
-    expect(signBody("s3cret", body)).toBe(
-      `sha256=${createHmac("sha256", "s3cret").update(body).digest("hex")}`
+    expect(signBody("s3cret", "1700000000", body)).toBe(
+      `sha256=${createHmac("sha256", "s3cret").update(`1700000000.${body}`).digest("hex")}`
     );
   });
 
@@ -95,8 +104,8 @@ describe("notify webhook: signature and delivery", () => {
     });
     const post = vi.fn().mockResolvedValue(200);
     await sendNotification("w1", payload, { post });
-    const [, body, signature] = post.mock.calls[0];
-    expect(signature).toBe(signBody("abc", body));
+    const [, body, signature, timestamp] = post.mock.calls[0];
+    expect(signature).toBe(signBody("abc", timestamp, body));
     expect(mockPrisma.operationalEvent.create).not.toHaveBeenCalled();
   });
 });

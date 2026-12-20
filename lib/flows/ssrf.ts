@@ -16,6 +16,26 @@ function v4Parts(ip: string): number[] | null {
     : null;
 }
 
+/** Eight 16-bit groups of an IPv6 address (handles "::" and a dotted v4 tail), or null. */
+function expandV6(ip: string): number[] | null {
+  let s = ip;
+  const dot = s.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
+  if (dot) {
+    const p = v4Parts(dot[2]);
+    if (!p) return null;
+    s = `${dot[1]}${((p[0] << 8) | p[1]).toString(16)}:${((p[2] << 8) | p[3]).toString(16)}`;
+  }
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const all = [...head, ...Array(halves.length === 2 ? missing : 0).fill("0"), ...tail];
+  const nums = all.map((h) => parseInt(h, 16));
+  return nums.length === 8 && nums.every((n) => Number.isInteger(n) && n >= 0 && n <= 0xffff) ? nums : null;
+}
+
 /** True for loopback, private, link-local, CGNAT, multicast and other non-public addresses. */
 export function isPrivateAddress(raw: string): boolean {
   const ip = raw.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
@@ -38,19 +58,23 @@ export function isPrivateAddress(raw: string): boolean {
     );
   }
   if (kind === 6) {
-    if (ip === "::" || ip === "::1") return true;
-    // IPv4-mapped (::ffff:a.b.c.d or ::ffff:aabb:ccdd): judge the embedded v4.
-    const mapped = ip.match(/^::ffff:(.+)$/);
-    if (mapped) {
-      const tail = mapped[1];
-      if (tail.includes(".")) return isPrivateAddress(tail);
-      const hex = tail.split(":").map((h) => parseInt(h, 16));
-      if (hex.length === 2 && hex.every((n) => Number.isInteger(n))) {
-        return isPrivateAddress(`${hex[0] >> 8}.${hex[0] & 255}.${hex[1] >> 8}.${hex[1] & 255}`);
-      }
-      return true;
+    const g = expandV6(ip);
+    if (!g) return true;
+    const v4 = (hi: number, lo: number) =>
+      `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+    // IPv4-mapped ::ffff:a.b.c.d
+    if (g.slice(0, 5).every((n) => n === 0) && g[5] === 0xffff) return isPrivateAddress(v4(g[6], g[7]));
+    // IPv4-compatible ::a.b.c.d (first six groups zero)
+    if (g.slice(0, 6).every((n) => n === 0)) return true;
+    // NAT64 64:ff9b::/96: judge the embedded v4
+    if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((n) => n === 0)) {
+      return isPrivateAddress(v4(g[6], g[7]));
     }
-    const first = parseInt(ip.split(":")[0] || "0", 16);
+    // 6to4 2002::/16 embeds the v4 in groups 1-2
+    if (g[0] === 0x2002) return isPrivateAddress(v4(g[1], g[2]));
+    // Teredo 2001:0::/32
+    if (g[0] === 0x2001 && g[1] === 0) return true;
+    const first = g[0];
     return (
       (first & 0xfe00) === 0xfc00 || // fc00::/7 unique local
       (first & 0xffc0) === 0xfe80 || // fe80::/10 link-local
