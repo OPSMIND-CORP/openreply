@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FlowGraph } from "../lib/flows/graph";
 import { validateForPublish } from "../lib/flows/validate";
 import { buildOfficeGraph } from "../lib/flows/office";
+import { advance, type EngineEffects, type OutboundMessage, type RunState } from "../lib/flows/engine";
 
 const { mockPrisma, publish } = vi.hoisted(() => ({
   mockPrisma: {
@@ -230,5 +231,31 @@ describe("activar", () => {
     expect(res.status).toBe(200);
     expect(publish).not.toHaveBeenCalled();
     expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("vídeo de llamada, sin recurso", () => {
+  it("quien pide el enlace lo recibe en ese momento, con el nombre del vídeo", async () => {
+    const graph = buildOfficeGraph(template, { ...input, resource: null });
+    const sent: OutboundMessage[] = [];
+    const now = new Date("2026-12-20T12:00:00Z");
+    const fx: EngineEffects = {
+      send: async (msg) => (sent.push(msg), "sent"),
+      schedule: async () => {},
+      setLeadFields: async () => {},
+      notifyManuel: async () => {},
+      markNeedsManuel: async () => {},
+      followsAccount: async () => true,
+      callAi: async () => ({ kind: "resourceRequest", fields: {}, message: null, costUsd: 0 }),
+      now: () => now,
+    };
+    const run = {
+      id: "r", nodeId: "sector", status: "ACTIVE", waitingFor: null, waitUntil: null, lastInboundAt: now,
+      resourceSentAt: null, stepCount: 0, aiTurns: 0, vars: {}, result: null,
+    } as RunState;
+    const out = await advance(graph, run, { kind: "start" }, fx);
+    expect(out.status).toBe("DONE");
+    expect(sent).toHaveLength(1);
+    expect(JSON.stringify(sent[0])).toContain(`utm_content=${input.utmContent}`);
   });
 });

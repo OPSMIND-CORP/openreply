@@ -490,6 +490,10 @@ async function aiTurn(
 
   if (decision.kind === "resourceRequest") {
     const resId = g.promisedResourceNodeId;
+    // Nothing promised but the fallback exit hands out a link (a call video: "send me the
+    // link"): take it now instead of going silent until the block times out.
+    const fallback = port(node, "error");
+    if (!resId && fallback && g.nodes[fallback]?.type === "booking") return { next: fallback };
     const res = resId ? g.nodes[resId] : undefined;
     if (resId && res && res.type === "resource" && !s.resourceSentAt) {
       const sent = await fx.send(resourceMessage(res), resId, s.stepCount);
