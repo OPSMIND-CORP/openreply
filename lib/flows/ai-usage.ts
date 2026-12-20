@@ -120,7 +120,7 @@ export async function recordAiCost(workspaceId: string, costUsd: number, at: Dat
   const limits = await loadLimits(workspaceId);
   if (!limits) return;
   const month = aiMonthKey(at);
-  const cost = Number.isFinite(costUsd) && costUsd > 0 && costUsd <= AI_MAX_CALL_COST_USD ? costUsd : 0;
+  const cost = Number.isFinite(costUsd) && costUsd > 0 ? Math.min(costUsd, AI_MAX_CALL_COST_USD) : 0;
   if (cost > 0) {
     await prisma.aiUsage.createMany({ data: [{ workspaceId, month }], skipDuplicates: true });
     await prisma.aiUsage.updateMany({ where: { workspaceId, month }, data: { costUsd: { increment: cost } } });

@@ -21,10 +21,9 @@ Abre el nodo **OpenAI** (es una petición HTTP a `api.openai.com`) y, en *Creden
 
 ## 3. Secreto de firma
 
-Es el mismo secreto que muestra OpenReply en los ajustes del espacio de trabajo.
-
-1. En n8n crea una credencial de tipo **Crypto** y pega el secreto en el campo **HMAC Secret**.
-2. Abre el nodo **HMAC** y elígela en *Credential for Crypto*.
+1. En OpenReply abre **Settings → «AI blocks (n8n)»** y pulsa **Generate secret**. El secreto se muestra **una sola vez**: cópialo en ese momento. Si lo pierdes, pulsa **Rotate secret** y vuelve a pegar el nuevo en n8n (el anterior deja de valer).
+2. En n8n crea una credencial de tipo **Crypto** y pega el secreto en el campo **Hmac Secret**.
+3. Abre el nodo **HMAC** y elígela en *Credential for Crypto*.
 
 Así el secreto no está en el archivo ni en una variable de entorno. No hace falta tocar ningún ajuste de n8n: la plantilla no usa `$env` ni el módulo `crypto` dentro de los nodos Code (que n8n puede bloquear con `N8N_BLOCK_ENV_ACCESS_IN_NODE` o `NODE_FUNCTION_ALLOW_BUILTIN`). El HMAC lo calcula el nodo Crypto y el nodo Code solo compara.
 
@@ -32,7 +31,7 @@ Así el secreto no está en el archivo ni en una variable de entorno. No hace fa
 
 1. Guarda y pulsa **Publish** (en n8n 2.x ya no hay interruptor *Active*; sin publicar solo funciona la URL de prueba).
 2. Abre el nodo **Webhook OpenReply** y copia la **Production URL** (acaba en `/webhook/openreply-ai`, no la de `webhook-test`).
-3. Pégala en el bloque de IA del lienzo de OpenReply.
+3. Pégala en el bloque de IA del lienzo de OpenReply. Tiene que ser una URL **https pública**: OpenReply rechaza `localhost` y las direcciones privadas o internas.
 
 ## 5. Probar
 

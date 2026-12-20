@@ -15,6 +15,8 @@ export type RunState = {
   stepCount: number;
   /** AI calls made in the AI block the run is in; reset to 0 on entering one. */
   aiTurns: number;
+  /** Message id of the last reply an AI block took: a replay of the same job is dropped. */
+  aiLastReplyMid: string | null;
   result: "viable" | "no_viable" | null;
 };
 
@@ -179,6 +181,9 @@ export async function advance(
       if (s.waitingFor !== "reply" && s.waitingFor !== "tap") return s;
       if (ev.nodeId !== undefined && ev.nodeId !== s.nodeId) return s;
       if (node.type === "ai" && s.waitingFor === "reply") {
+        // The same job run again after its state was saved (worker died before the ack): nothing to do.
+        if (ev.mid && ev.mid === s.aiLastReplyMid) return s;
+        s.aiLastReplyMid = ev.mid ?? null;
         // Another turn of the conversation: the block's turn counter carries on.
         s.lastInboundAt = ev.at;
         s.waitingFor = null;

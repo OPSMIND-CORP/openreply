@@ -4,7 +4,8 @@ ADD COLUMN     "aiMonthlyMaxCalls" INTEGER NOT NULL DEFAULT 30000,
 ADD COLUMN     "aiSecret" TEXT;
 
 -- AlterTable
-ALTER TABLE "FlowRun" ADD COLUMN     "aiTurns" INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE "FlowRun" ADD COLUMN     "aiLastReplyMid" TEXT,
+ADD COLUMN     "aiTurns" INTEGER NOT NULL DEFAULT 0;
 
 -- CreateTable
 CREATE TABLE "AiUsage" (

@@ -67,7 +67,7 @@ const NW =
   "(?:dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince|dieci[a-z]+|veinte|veinti[a-z]+|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|ciento|[a-z]*cientos|[a-z]*cientas|mil|millon|millones)";
 const NUM = `(?:\\d|(?<![a-z])${NW}(?![a-z]))`;
 const CUE =
-  "(?:precios?|tarifas?|cuotas?|cuestan?|costar[a-z]*|costes?|costos?|importes?|honorarios|mensualidad(?:es)?|tasas?|pagar|pagas?|pagan|pagos?|abono)";
+  "(?:precios?|tarifas?|cuotas?|cuestan?|costar[a-z]*|costes?|costos?|importes?|honorarios|mensualidad(?:es)?|tasas?|pagar[a-z]*|pagas?|pagan|pagos?|abono)";
 /** Currency signs, anywhere. */
 const MONEY_SIGN = /[€$£¥₹₽]/;
 /** Currency words and slang, anywhere, on text with the accents removed. */
@@ -77,11 +77,21 @@ const MONEY_WORD =
 const MONEY_DASH = /\d\s*[.,]\s*[-–—]/;
 /** A figure straight before a period: "149 al mes", "149/mes", "99 mensuales". A noun in between ("20 presupuestos al mes") is not a price. */
 const PER_PERIOD = new RegExp(
-  `${NUM}\\s*(?:[/\\\\]\\s*(?:mes|ano|dia|semana|mensual|anual)(?![a-z])|\\s(?:(?:al|por|cada|x)\\s+(?:mes|ano|dia|semana)(?![a-z])|(?:mensuales|mensual|anuales|anual|semanales|mensualidad)(?![a-z])|de\\s+(?:cuota|mensualidad|precio)))`
+  `${NUM}\\s*(?:[/\\\\]\\s*(?:mes|ano|dia|semana|hora|trimestre|mensual|anual)(?![a-z])|\\s(?:(?:al|por|cada|x)\\s+(?:mes|ano|dia|semana|hora|trimestre|semestre)(?![a-z])|(?:mensuales|mensual|anuales|anual|semanales|trimestrales|mensualidad)(?![a-z])|de\\s+(?:cuota|mensualidad|precio)))`
 );
 /** A price word with a figure close by, before or after. */
 const CUE_NEAR_NUMBER = new RegExp(
   `(?<![a-z])${CUE}(?![a-z])(?:\\W+[a-z]+){0,3}\\W+${NUM}|${NUM}(?:\\W+[a-z]+){0,2}\\W+${CUE}(?![a-z])`
+);
+
+/**
+ * Charging words ("cobramos", "comisión") with a figure close by, unless the figure is a span of
+ * time or a count ("¿Cobráis a 30 días?"). A percentage or an amount after them is a price.
+ */
+const COBRO_NUM = `(?:\\d[\\d.,]*(?![\\d.,])|(?<![a-z])${NW}(?![a-z]))(?!\\s*(?:dias?|horas?|semanas?|meses|mes|anos?|minutos?|veces|personas|obras|presupuestos|clientes))`;
+const COBRO = "(?:cobr[a-z]*|comisi[a-z]*)";
+const COBRO_NEAR_NUMBER = new RegExp(
+  `(?<![a-z])${COBRO}(?![a-z])(?:\\W+[a-z]+){0,3}\\W+${COBRO_NUM}|${COBRO_NUM}(?:\\W+[a-z]+){0,2}\\W+${COBRO}(?![a-z])`
 );
 
 /** Folds look-alike characters and common obfuscations so the filters see what a person would read. */
@@ -91,6 +101,7 @@ function plainText(text: string): string {
     .replace(/[\u200b-\u200f\u2060\ufeff\u00ad]/g, "")
     .replace(/[\u3002\uff61\uff0e\u2024\u2027]/g, ".")
     .replace(/[\[(]\s*\.\s*[\])]/g, ".")
+    .replace(/[\[(]\s*(punto|dot)\s*[\])]/gi, " $1 ")
     .replace(/\s+/g, " ");
 }
 
@@ -105,6 +116,14 @@ function hasBareDomain(plain: string): boolean {
       SENTENCE_TLDS.has(tld) &&
       !/^[/:?#]/.test(afterTail);
     if (!sentenceTypo) return true;
+  }
+  return false;
+}
+
+/** A figure that reads as an amount: 4.500, 12,000, 4500. Years (1900-2099) are not. */
+function hasBigNumber(folded: string): boolean {
+  for (const m of folded.matchAll(/(?<![\d.,])(?:\d{1,3}(?:[.,]\d{3})+|\d{4,})(?![\d])/g)) {
+    if (!/^(?:19|20)\d{2}$/.test(m[0])) return true;
   }
   return false;
 }
@@ -132,7 +151,9 @@ export function checkAiMessage(text: string, maxChars: number): string | null {
     MONEY_WORD.test(folded) ||
     MONEY_DASH.test(folded) ||
     PER_PERIOD.test(folded) ||
-    CUE_NEAR_NUMBER.test(folded)
+    CUE_NEAR_NUMBER.test(folded) ||
+    COBRO_NEAR_NUMBER.test(folded) ||
+    hasBigNumber(folded)
   ) {
     return "message_has_amount";
   }
@@ -160,8 +181,9 @@ export function sanitizeFields(raw: unknown): Record<string, string> {
 
 function sanitizeCost(raw: unknown): number {
   const v = (raw as { costUsd?: unknown } | null | undefined)?.costUsd;
-  if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > AI_MAX_CALL_COST_USD) return 0;
-  return Math.round(v * 1e6) / 1e6;
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return 0;
+  // A huge figure is still real money: it counts as the most one call can cost, never as 0.
+  return Math.round(Math.min(v, AI_MAX_CALL_COST_USD) * 1e6) / 1e6;
 }
 
 const err = (reason: string, costUsd = 0): AiDecision => ({ kind: "error", reason, costUsd });

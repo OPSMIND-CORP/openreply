@@ -148,6 +148,7 @@ function rowToState(row: RunRow): RunState {
     vars,
     stepCount: row.stepCount,
     aiTurns: row.aiTurns ?? 0,
+    aiLastReplyMid: row.aiLastReplyMid ?? null,
     result: (row.result as RunState["result"]) ?? null,
   };
 }
@@ -171,6 +172,7 @@ function stateDiff(row: RunRow, s: RunState, graph: FlowGraph) {
   if (JSON.stringify(s.vars) !== JSON.stringify(rowToState(row).vars)) data.vars = s.vars;
   if (s.stepCount !== row.stepCount) data.stepCount = s.stepCount;
   if (s.aiTurns !== (row.aiTurns ?? 0)) data.aiTurns = s.aiTurns;
+  if (s.aiLastReplyMid !== (row.aiLastReplyMid ?? null)) data.aiLastReplyMid = s.aiLastReplyMid;
   if (s.result !== (row.result ?? null)) data.result = s.result;
   if (s.status === "PAUSED" && row.status !== "PAUSED") {
     data.pausedReason = graph.nodes[s.nodeId]?.type === "notify" ? "notify" : "paused";

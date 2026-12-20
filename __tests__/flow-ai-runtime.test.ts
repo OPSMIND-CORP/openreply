@@ -162,6 +162,7 @@ function seedRun(over: Row = {}) {
     vars: {},
     stepCount: 3,
     aiTurns: 1,
+    aiLastReplyMid: null,
     result: null,
     pausedReason: null,
     ...over,
@@ -436,5 +437,18 @@ describe("AI block in the runtime", () => {
     expect(h.prisma.lead.create.mock.calls.length + h.prisma.lead.update.mock.calls.length).toBe(1);
     const data = (h.prisma.lead.create.mock.calls[0] ?? h.prisma.lead.update.mock.calls[0])[0].data;
     expect(data.needsManuel).toBe(true);
+  });
+
+  it("the same reply job run again after its state was saved does nothing (but a failed save is retried)", async () => {
+    addMessage({ runId: "run1", direction: "IN", nodeId: "in:mA", kind: "reply", text: "A" });
+    h.callN8n.mockResolvedValue(decision("uno"));
+    h.state.failNextCas = true;
+    await expect(handleFlowStep(reply("A", "mA"))).rejects.toThrow("db hiccup");
+    expect(h.state.run.aiLastReplyMid).toBeNull();
+    await handleFlowStep(reply("A", "mA")); // retry of the failed save: runs
+    expect(h.state.run.aiLastReplyMid).toBe("mA");
+    await handleFlowStep(reply("A", "mA")); // replay after the save: dropped
+    expect(h.callN8n).toHaveBeenCalledTimes(1);
+    expect(sentTexts()).toEqual(["uno"]);
   });
 });

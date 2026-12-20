@@ -453,6 +453,8 @@ model FlowRun {
   stepCount          Int           @default(0)
   // AI turns used in the current ai block
   aiTurns            Int           @default(0)
+  // Message id of the last reply an AI block took, so a replayed job is not taken twice
+  aiLastReplyMid     String?
   // Answers collected in this run
   vars               Json          @default("{}")
   // "viable" | "no_viable" | null

@@ -210,7 +210,8 @@ function AiSection() {
       if (p.success) {
         // Rotating the secret must not throw away limits typed but not saved yet.
         apply(p.data, Boolean(body.rotateSecret));
-        setNewSecret(p.data.newSecret ?? null);
+        // Saving limits must not hide a secret that was shown but not copied yet.
+        if (body.rotateSecret) setNewSecret(p.data.newSecret ?? null);
         setMessage({ ok: true, text: body.rotateSecret ? "Secret generated" : "Saved" });
       } else {
         setMessage({ ok: false, text: p.error ?? "Could not save" });

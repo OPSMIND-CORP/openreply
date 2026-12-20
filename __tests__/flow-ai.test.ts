@@ -183,6 +183,12 @@ describe("AI output rules", () => {
       "entra en opsmind.pro",
       "mira opsmind.agency/precios",
       "Opsmind.es",
+      "Cobramos 15% de comisión sobre lo que facturen",
+      "Son 35 por hora de trabajo",
+      "Te cobramos 5 por ciento de cada obra",
+      "El presupuesto total sería de 4.500",
+      "Pagarías 89 al trimestre aprox",
+      "Entra en opsmind (punto) es y reserva",
     ];
     for (const m of bad) expect(checkAiMessage(m, 400), m).not.toBeNull();
     const ok = [
@@ -203,6 +209,9 @@ describe("AI output rules", () => {
       "Vale.me parece bien",
       "Gracias.Es justo lo que buscaba",
       "Vale, 5 minutos",
+      "¿Cobráis a 30 días?",
+      "¿Qué porcentaje de obras se retrasa, un 20%?",
+      "Llevamos desde 2015 en esto",
     ];
     for (const m of ok) expect(checkAiMessage(m, 400), m).toBeNull();
     expect(checkAiMessage("a".repeat(400), 400)).toBeNull();
@@ -233,7 +242,8 @@ describe("AI output rules", () => {
     expect(cost(-1)).toBe(0);
     expect(cost(Number.NaN)).toBe(0);
     expect(cost("0.5")).toBe(0);
-    expect(cost(1e9)).toBe(0);
+    expect(cost(1e9)).toBe(5); // a huge figure counts as the maximum, never as 0
+    expect(cost(Infinity)).toBe(0);
     expect(cost(undefined)).toBe(0);
     expect(checkAiResponse({ branch: "viable" }, decide).costUsd).toBe(0);
   });

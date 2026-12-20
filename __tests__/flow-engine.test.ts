@@ -62,6 +62,7 @@ function run(over: Partial<RunState> = {}): RunState {
     vars: {},
     stepCount: 0,
     aiTurns: 0,
+    aiLastReplyMid: null,
     result: null,
     ...over,
   };
@@ -503,5 +504,22 @@ describe("flow engine: AI block", () => {
     const w = run({ nodeId: "ai", status: "PAUSED", waitingFor: "reply" });
     await advance(aiGraph(), w, { kind: "reply", text: "hola", nodeId: "ai", at: NOW }, f.fx);
     expect(f.aiCalls).toHaveLength(0);
+  });
+
+  it("a replayed reply job (same mid, after its state was saved) is dropped: no second call, cost or message", async () => {
+    const f = fakeFx({ ai: [dec.reply("uno"), dec.reply("dos"), dec.reply("tres")] });
+    const w = await advance(aiGraph(), run({ nodeId: "ai" }), { kind: "start" }, f.fx);
+    const ev = { kind: "reply", text: "hola", nodeId: "ai", mid: "m1", at: NOW } as const;
+    const s1 = await advance(aiGraph(), w, ev, f.fx);
+    expect(s1.aiLastReplyMid).toBe("m1");
+    expect(f.aiCalls).toHaveLength(2);
+    const replay = await advance(aiGraph(), s1, ev, f.fx);
+    expect(f.aiCalls).toHaveLength(2);
+    expect(texts(f)).toEqual(["uno", "dos"]);
+    expect(replay).toEqual(s1);
+    // a different message (a deferred one, or the retry of a turn whose save failed: state without the mid) still works
+    await advance(aiGraph(), s1, { ...ev, mid: "m2" }, f.fx);
+    await advance(aiGraph(), w, ev, f.fx);
+    expect(f.aiCalls).toHaveLength(4);
   });
 });
