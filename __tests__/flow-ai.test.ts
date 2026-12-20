@@ -156,6 +156,33 @@ describe("AI output rules", () => {
       "1.490,50 euros",
       "unos 300 dólares",
       "a".repeat(401),
+      // prices without a currency sign or word
+      "Son 149 al mes",
+      "cuesta 149",
+      "149/mes",
+      "desde 99 mensuales",
+      "precio: 99",
+      "tarifa de 299",
+      "149 pesos",
+      "ciento cuarenta y nueve pavos",
+      "ciento cuarenta y nueve €",
+      "ciento cuarenta y nueve al mes",
+      "149,-",
+      "100 bucks",
+      "99 dls",
+      "£20",
+      "mil quinientos de cuota",
+      "149 de cuota",
+      // links in disguise
+      "escríbenos en opsmind。es",
+      "mi correo es info@opsmind.es",
+      "info arroba opsmind",
+      "entra en 185.12.3.4",
+      "entra en opsmind punto es",
+      "opsmind dot com",
+      "entra en opsmind.pro",
+      "mira opsmind.agency/precios",
+      "Opsmind.es",
     ];
     for (const m of bad) expect(checkAiMessage(m, 400), m).not.toBeNull();
     const ok = [
@@ -165,6 +192,17 @@ describe("AI output rules", () => {
       "Tenemos 15 años de experiencia en reformas.",
       "Escríbeme entre las 10.30 y las 12.00",
       "Perfecto, lo vemos el 25.",
+      "¿Cuántas obras hacéis al mes?",
+      "¿Tardáis 2 días en hacer un presupuesto?",
+      "¿Hacéis el presupuesto en 2 días?",
+      "¿Trabajáis desde 2015?",
+      "¿Sois 5 en el equipo?",
+      "¿Perdéis 3 horas al día con los partes?",
+      "¿Os piden 20 presupuestos al mes?",
+      "¿Cuánto cuesta?",
+      "Vale.me parece bien",
+      "Gracias.Es justo lo que buscaba",
+      "Vale, 5 minutos",
     ];
     for (const m of ok) expect(checkAiMessage(m, 400), m).toBeNull();
     expect(checkAiMessage("a".repeat(400), 400)).toBeNull();

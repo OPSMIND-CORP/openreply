@@ -43,24 +43,70 @@ export type AiBlockRules = { mode: "decide" | "write"; branches: string[]; maxCh
 
 /** Top-level domains a bare "name.tld" is refused for. */
 const TLDS =
-  "com|es|net|org|io|me|co|app|dev|ly|gl|link|ai|eu|info|biz|xyz|online|site|shop|store|tv|cc|to|be|uk|us|fr|de|it|pt|mx|ar|cl|pe|ec|bo|uy|py|ve|cat|gal|eus|page|click|top|vip|club|live|fun|tech|cloud";
+  "com|es|net|org|io|me|co|app|dev|ly|gl|link|ai|eu|info|biz|xyz|online|site|shop|store|tv|cc|to|be|uk|us|fr|de|it|pt|mx|ar|cl|pe|ec|bo|uy|py|ve|cat|gal|eus|page|click|top|vip|club|live|fun|tech|cloud|" +
+  "pro|name|mobi|ink|art|design|agency|digital|email|network|world|today|news|blog|studio|work|works|solutions|services|company|group|team|zone|space|website|win|icu|rest|ru|cn|jp|in|nl|ch|at|se|no|dk|fi|pl|ie|gr|ca|au|nz|br|ws|sh|gg|so|im|is|fm|am|ms|nu|tk|ml|ga|cf|gq|pw|vc|la|mn|id|ph|sg|hk|tw|kr|za|ng|ke|tr|ua|cz|sk|hu|ro|bg|lt|lv|ee|hr|rs|si|lu|li|mt|cy|mc|ad|gi|do|gt|hn|ni|pa|sv|cr|cu|pr|bz|tt|jm|ag|dm|gd|lc|vg|ky|bm|bs|bb";
 const BARE_DOMAIN = new RegExp(
-  `(^|[^a-z0-9@._-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+(?:${TLDS})(?![a-z0-9-])`,
-  "i"
+  `(?<![a-z0-9@._-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)*[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)\\.(${TLDS})(?![a-z0-9-])`,
+  "gi"
 );
+/** "Vale.me parece bien": a missing space after a full stop, not an address. */
+const SENTENCE_WORDS = new Set([
+  "vale", "ok", "okay", "hola", "gracias", "perfecto", "claro", "genial", "bien", "bueno", "listo", "entendido",
+  "entonces", "ahora", "luego", "pues", "tambien", "ya", "si", "no", "saludos", "vamos", "ademas", "asi", "hoy",
+  "manana", "ayer", "cuando", "como", "porque", "aqui", "alli", "todo", "nada", "algo", "mas", "muy", "igual",
+]);
+const SENTENCE_TLDS = new Set(["es", "me", "to", "no", "it", "be", "us", "in", "at", "so", "is", "am", "ms", "do", "id", "la", "co"]);
 const URL_LIKE = /(?:https?|ftp):\/\/|www\./i;
-/** A currency sign next to a figure, on either side. */
-const MONEY_SIGN = /\d\s*[€$£]|[€$£]\s*\d/;
-/** Currency words, anywhere: "149 euros", "mil euros", "149eur", "99 USD", "300 dólares". */
-const MONEY_WORD = /(?<![a-z])(?:euros?|eur|usd|dolares?|dollars?)(?![a-z])/i;
+const EMAIL_LIKE = /[a-z0-9._%+-]+@[a-z0-9-]+|(?<![a-z])arroba(?![a-z])/i;
+const IPV4_LIKE = /(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d])/;
+/** "opsmind punto es", "opsmind dot com" (also "punto" between pieces). */
+const SPOKEN_DOMAIN = new RegExp(`(?<![a-z])(?:punto|dot)\\s+(?:${TLDS})(?![a-z])`, "i");
+
+/** Spanish number words (not "un/una/uno", which are ordinary words). */
+const NW =
+  "(?:dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince|dieci[a-z]+|veinte|veinti[a-z]+|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|ciento|[a-z]*cientos|[a-z]*cientas|mil|millon|millones)";
+const NUM = `(?:\\d|(?<![a-z])${NW}(?![a-z]))`;
+const CUE =
+  "(?:precios?|tarifas?|cuotas?|cuestan?|costar[a-z]*|costes?|costos?|importes?|honorarios|mensualidad(?:es)?|tasas?|pagar|pagas?|pagan|pagos?|abono)";
+/** Currency signs, anywhere. */
+const MONEY_SIGN = /[€$£¥₹₽]/;
+/** Currency words and slang, anywhere, on text with the accents removed. */
+const MONEY_WORD =
+  /(?<![a-z])(?:euros?|eur|usd|gbp|mxn|dolares?|dollars?|bucks?|pavos?|pesos?|dls|dlls|pelas?|pounds?|libras?|leuros?|lereles?)(?![a-z])/;
+/** "149,-" "149.–" */
+const MONEY_DASH = /\d\s*[.,]\s*[-–—]/;
+/** A figure straight before a period: "149 al mes", "149/mes", "99 mensuales". A noun in between ("20 presupuestos al mes") is not a price. */
+const PER_PERIOD = new RegExp(
+  `${NUM}\\s*(?:[/\\\\]\\s*(?:mes|ano|dia|semana|mensual|anual)(?![a-z])|\\s(?:(?:al|por|cada|x)\\s+(?:mes|ano|dia|semana)(?![a-z])|(?:mensuales|mensual|anuales|anual|semanales|mensualidad)(?![a-z])|de\\s+(?:cuota|mensualidad|precio)))`
+);
+/** A price word with a figure close by, before or after. */
+const CUE_NEAR_NUMBER = new RegExp(
+  `(?<![a-z])${CUE}(?![a-z])(?:\\W+[a-z]+){0,3}\\W+${NUM}|${NUM}(?:\\W+[a-z]+){0,2}\\W+${CUE}(?![a-z])`
+);
 
 /** Folds look-alike characters and common obfuscations so the filters see what a person would read. */
 function plainText(text: string): string {
   return text
     .normalize("NFKC")
     .replace(/[\u200b-\u200f\u2060\ufeff\u00ad]/g, "")
+    .replace(/[\u3002\uff61\uff0e\u2024\u2027]/g, ".")
     .replace(/[\[(]\s*\.\s*[\])]/g, ".")
     .replace(/\s+/g, " ");
+}
+
+function hasBareDomain(plain: string): boolean {
+  for (const m of plain.matchAll(BARE_DOMAIN)) {
+    const label = m[1].toLowerCase();
+    const tld = m[2].toLowerCase();
+    const afterTail = plain.slice((m.index ?? 0) + m[0].length);
+    // Only a lone ordinary word before a short ending, with nothing path-like after it.
+    const sentenceTypo =
+      SENTENCE_WORDS.has(label.normalize("NFD").replace(/[̀-ͯ]/g, "")) &&
+      SENTENCE_TLDS.has(tld) &&
+      !/^[/:?#]/.test(afterTail);
+    if (!sentenceTypo) return true;
+  }
+  return false;
 }
 
 /** null when the text may be sent; otherwise the reason it may not. */
@@ -68,9 +114,28 @@ export function checkAiMessage(text: string, maxChars: number): string | null {
   const limit = Math.min(Math.max(Math.floor(maxChars) || AI_DEFAULT_MAX_CHARS, 1), AI_MAX_CHARS_LIMIT);
   if (text.length > limit) return "message_too_long";
   const plain = plainText(text);
-  const folded = plain.normalize("NFD").replace(/[̀-ͯ]/g, "");
-  if (URL_LIKE.test(plain) || BARE_DOMAIN.test(plain)) return "message_has_link";
-  if (MONEY_SIGN.test(plain) || MONEY_WORD.test(folded)) return "message_has_amount";
+  const folded = plain
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase();
+  if (
+    URL_LIKE.test(plain) ||
+    EMAIL_LIKE.test(plain) ||
+    IPV4_LIKE.test(plain) ||
+    SPOKEN_DOMAIN.test(folded) ||
+    hasBareDomain(folded)
+  ) {
+    return "message_has_link";
+  }
+  if (
+    MONEY_SIGN.test(plain) ||
+    MONEY_WORD.test(folded) ||
+    MONEY_DASH.test(folded) ||
+    PER_PERIOD.test(folded) ||
+    CUE_NEAR_NUMBER.test(folded)
+  ) {
+    return "message_has_amount";
+  }
   return null;
 }
 

@@ -45,10 +45,11 @@ export function postSigned(
   body: string,
   signature: string,
   timestamp: string,
-  opts: { timeoutMs?: number; maxBytes?: number } = {}
+  opts: { timeoutMs?: number; maxBytes?: number; readBody?: boolean } = {}
 ): Promise<SignedPostResult> {
   const timeoutMs = opts.timeoutMs ?? NOTIFY_TIMEOUT_MS;
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  const readBody = opts.readBody ?? true;
   return new Promise((resolve, reject) => {
     let settled = false;
     const done = (fn: () => void) => {
@@ -83,6 +84,12 @@ export function postSigned(
         },
       },
       (res) => {
+        if (!readBody) {
+          // The status is all that matters: any 2xx is success, the body is not read or buffered.
+          res.resume();
+          done(() => resolve({ status: res.statusCode ?? 0, text: "" }));
+          return;
+        }
         const chunks: Buffer[] = [];
         let size = 0;
         res.on("data", (c: Buffer) => {
@@ -101,6 +108,7 @@ export function postSigned(
         res.on("error", (e) => done(() => reject(e)));
       }
     );
+    // With the body read this bounds the whole exchange; without it, the wait for the status.
     const deadline = setTimeout(() => {
       const err = new Error(`Timed out after ${Math.round(timeoutMs / 1000)} s`);
       done(() => reject(err));
@@ -112,7 +120,7 @@ export function postSigned(
 }
 
 async function postJson(url: URL, body: string, signature: string, timestamp: string): Promise<number> {
-  return (await postSigned(url, body, signature, timestamp, { timeoutMs: NOTIFY_TIMEOUT_MS })).status;
+  return (await postSigned(url, body, signature, timestamp, { timeoutMs: NOTIFY_TIMEOUT_MS, readBody: false })).status;
 }
 
 /**
@@ -137,7 +145,7 @@ export type SpendNotice = {
 };
 
 /**
- * Tells the workspace's webhook about the AI spend (80 % of the limit, or the
+ * Tells the workspace's webhook about the AI spend (true when delivered or when there is no webhook, false when delivery failed) (80 % of the limit, or the
  * limit reached). Same signed delivery as the lead notices; there is no lead or
  * run, so those fields are null and `type` says what it is.
  */
@@ -145,12 +153,12 @@ export async function sendSpendNotice(
   workspaceId: string,
   notice: SpendNotice,
   deps: { post?: typeof postJson } = {}
-): Promise<void> {
+): Promise<boolean> {
   const note =
     notice.kind === "cap"
       ? `AI spending limit reached for ${notice.month}: the AI blocks now take their error exit until next month.`
       : `AI spending is at 80 % of the limit for ${notice.month}.`;
-  await deliver(
+  return deliver(
     workspaceId,
     { type: "ai_spend", lead: null, run: null, note, conversation: [], spend: notice },
     { month: notice.month },
@@ -163,13 +171,13 @@ async function deliver(
   payload: object,
   logPayload: Record<string, string>,
   deps: { post?: typeof postJson }
-): Promise<void> {
+): Promise<boolean> {
   try {
     const ws = await prisma.workspace.findUnique({
       where: { id: workspaceId },
       select: { notifyWebhookUrl: true, notifySecret: true },
     });
-    if (!ws?.notifyWebhookUrl || !ws.notifySecret) return;
+    if (!ws?.notifyWebhookUrl || !ws.notifySecret) return true; // nothing to deliver to: not a failure
     try {
       const url = await assertPublicHttpsUrl(ws.notifyWebhookUrl);
       const body = JSON.stringify(payload);
@@ -177,6 +185,7 @@ async function deliver(
       const signature = signBody(decryptToken(ws.notifySecret), timestamp, body);
       const status = await (deps.post ?? postJson)(url, body, signature, timestamp);
       if (status < 200 || status >= 300) throw new Error(`The webhook answered ${status}`);
+      return true;
     } catch (err) {
       await prisma.operationalEvent.create({
         data: {
@@ -187,8 +196,10 @@ async function deliver(
           payload: logPayload,
         },
       });
+      return false;
     }
   } catch (err) {
     console.error("[Flow] Could not deliver the notification", err);
+    return false;
   }
 }

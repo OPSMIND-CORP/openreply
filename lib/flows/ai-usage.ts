@@ -74,7 +74,16 @@ async function warnIfNeeded(workspaceId: string, month: string, limits: Limits):
   } catch (e) {
     console.error("[Flow] Could not log the AI spend notice", e);
   }
-  await sendSpendNotice(workspaceId, notice);
+  // Not awaited: a slow webhook must not hold up the AI turn. If delivery fails the
+  // flag is cleared so a later call tries again; a delivered notice never repeats.
+  const release = () =>
+    prisma.aiUsage
+      .updateMany({ where: { workspaceId, month, [flag]: true }, data: { [flag]: false } })
+      .catch((e) => console.error("[Flow] Could not re-arm the AI spend notice", e));
+  void Promise.resolve(sendSpendNotice(workspaceId, notice)).then(
+    (ok) => (ok === false ? release() : undefined),
+    () => release()
+  );
 }
 
 /**

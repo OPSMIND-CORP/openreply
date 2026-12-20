@@ -1,4 +1,4 @@
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { prisma } from "@/lib/db/client";
 import { getRedisConnection } from "@/lib/queue/client";
 import type { AiDecision, AiRequest } from "./ai";
@@ -24,6 +24,18 @@ export async function acquireRunLock(runId: string): Promise<string | null> {
   const token = randomUUID();
   const ok = await getRedisConnection().set(lockKey(runId), token, "PX", RUN_LOCK_TTL_MS, "NX");
   return ok === "OK" ? token : null;
+}
+
+const RENEW_SCRIPT =
+  'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("pexpire", KEYS[1], ARGV[2]) else return 0 end';
+
+/** The step lost its lock (it expired and may be held by another step): stop without calling or sending. */
+export class LockLostError extends Error {}
+
+/** Extends the lock for another full TTL, only if this owner still holds it. */
+export async function renewRunLock(runId: string, token: string): Promise<boolean> {
+  const r = await getRedisConnection().eval(RENEW_SCRIPT, 1, lockKey(runId), token, String(RUN_LOCK_TTL_MS));
+  return Number(r) === 1;
 }
 
 /** Releases only a lock this owner still holds (it may have expired and been taken by another step). */
@@ -57,8 +69,15 @@ export function releaseAiSlot(): void {
 // ─── A retried step reuses its first answer ─────────────────────────────────────
 
 const DECISION_TTL_S = 60 * 60;
-const decisionKey = (runId: string, nodeId: string, attempt: number) =>
-  `flowai_${runId}_${Buffer.from(nodeId).toString("base64url")}_${attempt}`;
+const decisionKey = (runId: string, nodeId: string, attempt: number, turn: string) =>
+  `flowai_${runId}_${Buffer.from(nodeId).toString("base64url")}_${attempt}_${turn}`;
+
+/** Identifies what triggered a turn (the inbound message, or entering the block), so another message never reuses its answer. */
+export function turnId(trigger?: { text: string; mid?: string }): string {
+  if (!trigger) return "enter";
+  const basis = trigger.mid ? `m:${trigger.mid}` : `t:${trigger.text}`;
+  return createHash("sha256").update(basis).digest("hex").slice(0, 24);
+}
 
 const KINDS = new Set(["branch", "reply", "resourceRequest", "error"]);
 
@@ -67,9 +86,9 @@ const KINDS = new Set(["branch", "reply", "resourceRequest", "error"]);
  * message went out and BullMQ retries it, the retry uses that same answer (its
  * send is deduplicated by its claim) instead of asking n8n for a different one.
  */
-export async function readAiDecision(runId: string, nodeId: string, attempt: number): Promise<AiDecision | null> {
+export async function readAiDecision(runId: string, nodeId: string, attempt: number, turn: string): Promise<AiDecision | null> {
   try {
-    const raw = await getRedisConnection().get(decisionKey(runId, nodeId, attempt));
+    const raw = await getRedisConnection().get(decisionKey(runId, nodeId, attempt, turn));
     if (!raw) return null;
     const d = JSON.parse(raw) as AiDecision;
     return d && typeof d === "object" && KINDS.has(d.kind) ? d : null;
@@ -78,9 +97,9 @@ export async function readAiDecision(runId: string, nodeId: string, attempt: num
   }
 }
 
-export async function writeAiDecision(runId: string, nodeId: string, attempt: number, d: AiDecision): Promise<void> {
+export async function writeAiDecision(runId: string, nodeId: string, attempt: number, turn: string, d: AiDecision): Promise<void> {
   try {
-    await getRedisConnection().set(decisionKey(runId, nodeId, attempt), JSON.stringify(d), "EX", DECISION_TTL_S);
+    await getRedisConnection().set(decisionKey(runId, nodeId, attempt, turn), JSON.stringify(d), "EX", DECISION_TTL_S);
   } catch (err) {
     console.error(`[Flow] Could not keep the AI answer of run ${runId}:`, err);
   }

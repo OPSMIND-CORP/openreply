@@ -46,8 +46,11 @@ import {
   graphHasAi,
   readAiDecision,
   releaseAiSlot,
+  LockLostError,
   releaseRunLock,
+  renewRunLock,
   takeAiSlot,
+  turnId,
   writeAiDecision,
 } from "./ai-run";
 import { legacyTrackedLinks } from "./links";
@@ -212,7 +215,13 @@ async function trackedUrlMap(node: FlowNode | undefined): Promise<Map<string, st
 
 // ─── The engine's real effects ──────────────────────────────────────────────────
 
-function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null): EngineEffects {
+function buildEffects(
+  row: RunRow,
+  graph: FlowGraph,
+  lastInboundAt: Date | null,
+  /** The run lock this step holds (flows with AI blocks only). */
+  lockToken?: string
+): EngineEffects {
   const { automation } = row;
   const igId = automation.instagramAccount.instagramId;
   const token = (): string | null => {
@@ -289,7 +298,8 @@ function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null)
       if (!node || node.type !== "ai") return fail("not_an_ai_block", false);
 
       // A retry of this very turn: same answer, no second call, no second charge.
-      const kept = await readAiDecision(row.id, nodeId, attempt);
+      const turn = turnId(input.trigger);
+      const kept = await readAiDecision(row.id, nodeId, attempt, turn);
       if (kept) {
         await stillMine();
         return kept;
@@ -309,12 +319,16 @@ function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null)
 
       const request = await buildAiRequest(row, nodeId, input);
       await stillMine();
+      // One step can chain several AI calls: keep the lock alive, and stop if it was lost.
+      if (lockToken && !(await renewRunLock(row.id, lockToken))) {
+        throw new LockLostError(`Run ${row.id} lost its lock`);
+      }
       // Cap check, just before the call; it also counts the call.
       const slot = await reserveAiCall(row.workspaceId);
       if (!slot.allowed) return fail(`limit_${slot.reason}`, false);
 
       const decision = await callN8n(node.data.webhookUrl, secret, request, { maxChars: input.maxChars });
-      await writeAiDecision(row.id, nodeId, attempt, decision);
+      await writeAiDecision(row.id, nodeId, attempt, turn, decision);
       try {
         await recordAiCost(row.workspaceId, decision.costUsd);
       } catch (err) {
@@ -531,9 +545,11 @@ async function dispatch(
 
 // ─── flow-step handler ──────────────────────────────────────────────────────────
 
-/** Pause between tries when a run (or the AI slots) is busy, and how many tries before it is an error. */
+/** Pause between tries when a run (or the AI slots) is busy, and how many busy-run tries before a step is dropped. */
 const DEFER_MS = 3_000;
 const MAX_DEFERRALS = 200;
+
+type Deferred = "busy" | "slots";
 
 /**
  * Applies one event to a run. The state is saved with compare-and-set on
@@ -546,22 +562,49 @@ const MAX_DEFERRALS = 200;
  */
 export async function handleFlowStep(job: FlowStepJob): Promise<void> {
   const res = await applyEvent(job.runId, reviveEvent(job.event));
-  if (res === "deferred") {
-    const n = (job.deferrals ?? 0) + 1;
-    if (n > MAX_DEFERRALS) throw new Error(`Run ${job.runId} stayed busy for too long`);
-    await getDMQueue().add(
-      FLOW_STEP_JOB_NAME,
-      { ...job, deferrals: n } satisfies FlowStepJob,
-      { delay: DEFER_MS + Math.floor(Math.random() * 1_000), jobId: `flowdefer_${job.runId}_${randomUUID()}` }
-    );
+  if (!res) return;
+  const n = (job.deferrals ?? 0) + (res === "busy" ? 1 : 0);
+  if (res === "busy" && n > MAX_DEFERRALS) {
+    await dropDeferred(job.runId, `${job.event.kind} event`);
+    return;
   }
+  await getDMQueue().add(
+    FLOW_STEP_JOB_NAME,
+    { ...job, deferrals: n } satisfies FlowStepJob,
+    { delay: DEFER_MS + Math.floor(Math.random() * 1_000), jobId: `flowdefer_${job.runId}_${randomUUID()}` }
+  );
+}
+
+/** A step that never got the run for ~10 minutes is dropped, but never silently: it is logged and Manuel is flagged. */
+async function dropDeferred(runId: string, what: string): Promise<void> {
+  console.error(`[Flow] Run ${runId} stayed busy: dropping a ${what}`);
+  const row = await prisma.flowRun.findUnique({
+    where: { id: runId },
+    select: { workspaceId: true, instagramAccountId: true, igUserId: true },
+  });
+  if (!row) return;
+  await prisma.operationalEvent.create({
+    data: {
+      workspaceId: row.workspaceId,
+      source: "SYSTEM",
+      level: "ERROR",
+      message: `Flow run ${runId} stayed busy for too long: a ${what} was dropped`,
+      payload: { runId },
+    },
+  });
+  await upsertLead({
+    workspaceId: row.workspaceId,
+    instagramAccountId: row.instagramAccountId,
+    igUserId: row.igUserId,
+    needsManuel: true,
+  });
 }
 
 async function applyEvent(
   runId: string,
   ev: EngineEvent,
   opts: { rescue?: boolean } = {}
-): Promise<"deferred" | undefined> {
+): Promise<Deferred | undefined> {
   const row = await loadRunRow(runId);
   if (!row) return;
   const loaded = await loadFlowVersion(row.flowVersionId);
@@ -574,12 +617,16 @@ async function applyEvent(
     await applyLoop(runId, ev, opts, { row, loaded });
     return;
   }
-  if (!takeAiSlot()) return "deferred";
+  if (!takeAiSlot()) return "slots";
   try {
     const token = await acquireRunLock(runId);
-    if (!token) return "deferred";
+    if (!token) return "busy";
     try {
-      await applyLoop(runId, ev, opts);
+      await applyLoop(runId, ev, opts, undefined, token);
+    } catch (err) {
+      // The lock expired under a long step: nothing was saved, try the event again later.
+      if (err instanceof LockLostError) return "busy";
+      throw err;
     } finally {
       await releaseRunLock(runId, token);
     }
@@ -592,7 +639,8 @@ async function applyLoop(
   runId: string,
   ev: EngineEvent,
   opts: { rescue?: boolean },
-  first?: { row: RunRow; loaded: LoadedFlow }
+  first?: { row: RunRow; loaded: LoadedFlow },
+  lockToken?: string
 ): Promise<void> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const pre = attempt === 0 ? first : undefined;
@@ -608,7 +656,7 @@ async function applyLoop(
       "at" in ev && (!state.lastInboundAt || ev.at > state.lastInboundAt) && ev.kind !== "resourceRequest"
         ? ev.at
         : state.lastInboundAt;
-    const fx = buildEffects(row, loaded.graph, inbound);
+    const fx = buildEffects(row, loaded.graph, inbound, lockToken);
     let next: RunState;
     try {
       next = await advance(loaded.graph, state, ev, fx);
@@ -691,9 +739,12 @@ export async function handleFlowRescue(job: FlowRescueJob): Promise<void> {
   const loaded = await loadFlowVersion(row.flowVersionId);
   if (!loaded?.graph.promisedResourceNodeId) return;
   const res = await applyEvent(job.runId, { kind: "resourceRequest", at: new Date() }, { rescue: true });
-  if (res === "deferred") {
-    const n = (job.deferrals ?? 0) + 1;
-    if (n > MAX_DEFERRALS) throw new Error(`Run ${job.runId} stayed busy for too long`);
+  if (res) {
+    const n = (job.deferrals ?? 0) + (res === "busy" ? 1 : 0);
+    if (res === "busy" && n > MAX_DEFERRALS) {
+      await dropDeferred(job.runId, "rescue of the promised resource");
+      return;
+    }
     await getDMQueue().add(
       FLOW_RESCUE_JOB_NAME,
       { ...job, deferrals: n } satisfies FlowRescueJob,
