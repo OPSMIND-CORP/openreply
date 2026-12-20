@@ -136,6 +136,7 @@ describe("AI output rules", () => {
 
   it("messages: no links, bare domains, amounts or overlong text", () => {
     const bad = [
+      "Pues mira, el precio es\n\n99 para empresas",
       "mira https://opsmind.es/precios",
       "http://x.com",
       "entra en www.opsmind.es",

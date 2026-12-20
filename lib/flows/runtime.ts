@@ -341,6 +341,10 @@ function buildEffects(
       return decision;
     },
 
+    async typingPause(text) {
+      await new Promise((r) => setTimeout(r, Math.min(1_000 + text.length * 25, 3_500)));
+    },
+
     async send(msg: OutboundMessage, nodeId: string, attempt: number) {
       // 24 h window: never DM outside it.
       if (!lastInboundAt || Date.now() - lastInboundAt.getTime() > DAY_MS) return "windowClosed";
@@ -637,6 +641,27 @@ async function applyEvent(
   }
 }
 
+/** How long an AI block waits for the person to finish: people write in several short messages. */
+const AI_REPLY_QUIET_MS = 8_000;
+
+/**
+ * A reply to an AI block is skipped when the person has written again since: the
+ * latest message answers for all of them (the AI reads the whole conversation).
+ */
+async function supersededReply(row: RunRow, graph: FlowGraph, ev: EngineEvent): Promise<boolean> {
+  if (ev.kind !== "reply" || !ev.mid || graph.nodes[row.currentNodeId]?.type !== "ai") return false;
+  const mine = await prisma.flowMessage.findFirst({
+    where: { runId: row.id, nodeId: `in:${ev.mid}`, direction: "IN" },
+    select: { createdAt: true },
+  });
+  if (!mine) return false;
+  const newer = await prisma.flowMessage.findFirst({
+    where: { runId: row.id, direction: "IN", kind: "reply", createdAt: { gt: mine.createdAt } },
+    select: { id: true },
+  });
+  return Boolean(newer);
+}
+
 async function applyLoop(
   runId: string,
   ev: EngineEvent,
@@ -658,6 +683,7 @@ async function applyLoop(
       "at" in ev && (!state.lastInboundAt || ev.at > state.lastInboundAt) && ev.kind !== "resourceRequest"
         ? ev.at
         : state.lastInboundAt;
+    if (await supersededReply(row, loaded.graph, ev)) return;
     const fx = buildEffects(row, loaded.graph, inbound, lockToken);
     let next: RunState;
     try {
@@ -1134,12 +1160,13 @@ async function enqueueStep(
   stepCount: number,
   ev: EngineEvent,
   kind: string,
-  extra: string
+  extra: string,
+  delay?: number
 ): Promise<void> {
   await getDMQueue().add(
     FLOW_STEP_JOB_NAME,
     { runId, event: serializeEvent(ev) } satisfies FlowStepJob,
-    { jobId: flowStepJobId(runId, stepCount, kind, extra) }
+    { jobId: flowStepJobId(runId, stepCount, kind, extra), ...(delay ? { delay } : {}) }
   );
 }
 
@@ -1192,6 +1219,10 @@ export async function routeInboundToRun(event: {
 
   const a = run.automation;
   await enqueueOrUnclaim(claimed.id, async () => {
+    // Only questions and AI blocks wait for a "reply"; only the AI waits for the person to finish.
+    const atAi =
+      run.waitingFor === "reply" &&
+      (await loadFlowVersion(run.flowVersionId))?.graph.nodes[run.currentNodeId]?.type === "ai";
     await enqueueStep(
       run.id,
       run.stepCount,
@@ -1204,7 +1235,8 @@ export async function routeInboundToRun(event: {
         at,
       },
       "reply",
-      event.messageId
+      event.messageId,
+      atAi ? AI_REPLY_QUIET_MS : undefined
     );
     // Asking for the campaign's keyword again means "send me the resource".
     if (!a.matchAnyWord && matchKeywords(event.text, a.keywords, a.wholeWordMatch).matched) {

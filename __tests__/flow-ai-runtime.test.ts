@@ -116,6 +116,7 @@ function matches(row: Row, where: Row): boolean {
       const o = v as Record<string, unknown>;
       if ("not" in o) return o.not === null ? cur != null : cur !== o.not;
       if ("lte" in o) return (cur as number) <= (o.lte as number);
+      if ("gt" in o) return (cur as number) > (o.gt as number);
       if ("in" in o) return (o.in as unknown[]).includes(cur);
     }
     return cur === v;
@@ -255,7 +256,6 @@ const sentTexts = () => h.send.mock.calls.map((c) => c[3] as string);
 describe("AI block in the runtime", () => {
   it("two replies at once: n8n is never called twice at the same time and the second is processed afterwards", async () => {
     addMessage({ runId: "run1", direction: "IN", nodeId: "in:mA", kind: "reply", text: "A" });
-    addMessage({ runId: "run1", direction: "IN", nodeId: "in:mB", kind: "reply", text: "B" });
     let running = 0;
     let peak = 0;
     const gate = deferred<AiDecision>();
@@ -274,6 +274,7 @@ describe("AI block in the runtime", () => {
     const first = handleFlowStep(reply("A", "mA"));
     await tick();
     expect(h.callN8n).toHaveBeenCalledTimes(1);
+    addMessage({ runId: "run1", direction: "IN", nodeId: "in:mB", kind: "reply", text: "B" });
     await handleFlowStep(reply("B", "mB")); // busy: deferred, not dropped, not concurrent
     expect(h.callN8n).toHaveBeenCalledTimes(1);
     const deferredJob = h.queueAdd.mock.calls.find((c) => c[0] === "flow-step");
@@ -379,12 +380,56 @@ describe("AI block in the runtime", () => {
     expect(h.state.run.status).toBe("DONE");
   });
 
+  it("three messages in a row get one answer that reads all three, whatever order their jobs run in", async () => {
+    for (const t of ["A", "B", "C"]) addMessage({ runId: "run1", direction: "IN", nodeId: `in:m${t}`, kind: "reply", text: t });
+    h.callN8n.mockResolvedValue(decision("una sola"));
+    await handleFlowStep(reply("B", "mB"));
+    await handleFlowStep(reply("C", "mC"));
+    await handleFlowStep(reply("A", "mA"));
+    expect(h.callN8n).toHaveBeenCalledTimes(1);
+    expect((h.callN8n.mock.calls[0][2] as AiRequest).conversation.map((m) => m.text)).toEqual(["¿Sector?", "A", "B", "C"]);
+    expect(sentTexts()).toEqual(["una sola"]);
+    expect(h.state.run.aiTurns).toBe(2);
+  });
+
+  it("an answer in parts: a retry sends only the missing part, and nothing more once Manuel takes over", async () => {
+    const pauses: number[] = [];
+    const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
+      pauses.push(ms ?? 0);
+      queueMicrotask(fn);
+      return 0;
+    }) as unknown as typeof setTimeout);
+    try {
+      addMessage({ runId: "run1", direction: "IN", nodeId: "in:mA", kind: "reply", text: "A" });
+      h.callN8n.mockResolvedValue(decision("uno\n\ndos\n\ntres"));
+      h.send.mockImplementationOnce(async () => ({ message_id: "p1" })).mockImplementationOnce(async () => {
+        throw new Error("network");
+      });
+      await expect(handleFlowStep(reply("A", "mA"))).rejects.toThrow("network");
+      await handleFlowStep(reply("A", "mA"));
+      expect(h.callN8n).toHaveBeenCalledTimes(1);
+      expect(sentTexts()).toEqual(["uno", "dos", "dos", "tres"]); // the first "dos" never went out
+
+      h.send.mockClear();
+      addMessage({ runId: "run1", direction: "IN", nodeId: "in:mB", kind: "reply", text: "B" });
+      h.send.mockImplementationOnce(async () => {
+        Object.assign(h.state.run, { status: "PAUSED", stepCount: (h.state.run.stepCount as number) + 1 });
+        return { message_id: "p2" };
+      });
+      await handleFlowStep(reply("B", "mB"));
+      expect(sentTexts()).toEqual(["uno"]);
+      expect(Math.max(...pauses)).toBeLessThanOrEqual(3_500);
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
   it("a retry brought by a different message never reuses the first message's answer", async () => {
     addMessage({ runId: "run1", direction: "IN", nodeId: "in:mA", kind: "reply", text: "A" });
-    addMessage({ runId: "run1", direction: "IN", nodeId: "in:mB", kind: "reply", text: "B" });
     h.callN8n.mockResolvedValueOnce(decision("para A")).mockResolvedValueOnce(decision("para B"));
     h.state.failNextCas = true; // the process "dies" after sending, before saving
     await expect(handleFlowStep(reply("A", "mA"))).rejects.toThrow("db hiccup");
+    addMessage({ runId: "run1", direction: "IN", nodeId: "in:mB", kind: "reply", text: "B" });
     await handleFlowStep(reply("B", "mB")); // takes the lock first; the state is still the old one
     expect(h.callN8n).toHaveBeenCalledTimes(2);
     expect(sentTexts()).toContain("para A");

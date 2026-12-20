@@ -128,11 +128,24 @@ function hasBigNumber(folded: string): boolean {
   return false;
 }
 
+export const AI_MAX_PARTS = 3;
+
+/** An answer with blank lines goes out as up to three separate messages, the way people write in a DM. */
+export function splitAiMessage(message: string): string[] {
+  const parts = message
+    .split(/\n\s*\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length <= AI_MAX_PARTS) return parts;
+  return [...parts.slice(0, AI_MAX_PARTS - 1), parts.slice(AI_MAX_PARTS - 1).join("\n")];
+}
+
 /** null when the text may be sent; otherwise the reason it may not. */
 export function checkAiMessage(text: string, maxChars: number): string | null {
   const limit = Math.min(Math.max(Math.floor(maxChars) || AI_DEFAULT_MAX_CHARS, 1), AI_MAX_CHARS_LIMIT);
   if (text.length > limit) return "message_too_long";
-  const plain = plainText(text);
+  // One line: a price cut in two by a line break (or by two messages) is still a price.
+  const plain = plainText(text).replace(/\s+/g, " ");
   const folded = plain
     .normalize("NFD")
     .replace(/[̀-ͯ]/g, "")

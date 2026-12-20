@@ -1,6 +1,6 @@
 import type { FlowGraph, FlowNode, NodeId } from "./graph";
 import { DEFAULT_FOLLOW_PROMPT } from "./walk";
-import type { AiDecision } from "./ai";
+import { splitAiMessage, type AiDecision } from "./ai";
 
 export type RunState = {
   id: string;
@@ -76,6 +76,8 @@ export type EngineEffects = {
    * run's stepCount for this turn, so a retried step reuses its first answer.
    */
   callAi(nodeId: string, attempt: number, input: AiTurnInput): Promise<AiDecision>;
+  /** Waits as long as a person would take to type `text`, between two parts of one answer. */
+  typingPause?(text: string): Promise<void>;
   now(): Date;
 };
 
@@ -445,8 +447,15 @@ async function aiTurn(
   // Decide mode never talks, whatever the answer says.
   const message = d.mode === "write" ? decision.message : null;
   if (message) {
-    const bad = await sendAndCheck({ kind: "text", text: message });
-    if (bad) return { state: bad };
+    // Each part takes its own step number, so a retry resends only what is missing.
+    for (const [i, part] of splitAiMessage(message).entries()) {
+      if (i > 0) {
+        s.stepCount++;
+        await fx.typingPause?.(part);
+      }
+      const bad = await sendAndCheck({ kind: "text", text: part });
+      if (bad) return { state: bad };
+    }
   }
   if (Object.keys(decision.fields).length) {
     Object.assign(s.vars, decision.fields);
