@@ -37,6 +37,7 @@ import {
 import { loadFlowVersion, type LoadedFlow } from "./store";
 import type { FlowGraph, FlowNode } from "./graph";
 import { upsertLead } from "./leads";
+import { sendNotification } from "./notify";
 import { DEFAULT_FOLLOW_PROMPT } from "./walk";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -315,6 +316,44 @@ function buildEffects(row: RunRow, graph: FlowGraph, lastInboundAt: Date | null)
           payload: { runId: row.id, automationId: row.automationId, igUserId: row.igUserId, note },
         },
       });
+      // Tell Manuel's webhook (never throws; failures are logged as events).
+      try {
+        const [lead, messages] = await Promise.all([
+          prisma.lead.findUnique({
+            where: {
+              instagramAccountId_igUserId: {
+                instagramAccountId: row.instagramAccountId,
+                igUserId: row.igUserId,
+              },
+            },
+            select: { igUserId: true, username: true, fields: true, lastResult: true },
+          }),
+          prisma.flowMessage.findMany({
+            where: { runId: row.id },
+            orderBy: { createdAt: "asc" },
+            take: 200,
+            select: { direction: true, kind: true, text: true, createdAt: true },
+          }),
+        ]);
+        await sendNotification(row.workspaceId, {
+          lead,
+          run: {
+            id: row.id,
+            campaign: automation.name,
+            result: row.result,
+            nodeId: row.currentNodeId,
+          },
+          note,
+          conversation: messages.map((m) => ({
+            direction: m.direction,
+            kind: m.kind,
+            text: m.text,
+            at: m.createdAt.toISOString(),
+          })),
+        });
+      } catch (err) {
+        console.error(`[Flow] Notify failed for run ${row.id}:`, errText(err));
+      }
     },
 
     async markNeedsManuel(reason) {

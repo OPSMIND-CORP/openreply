@@ -45,6 +45,116 @@ interface WorkspaceMembersData {
   }>;
 }
 
+function NotifySection() {
+  const [loaded, setLoaded] = useState(false);
+  const [url, setUrl] = useState("");
+  const [secret, setSecret] = useState<string | null>(null);
+  const [canManage, setCanManage] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    fetch("/api/workspace/notify")
+      .then((r) => r.json())
+      .then((p) => {
+        if (!p.success) return;
+        setUrl(p.data.url ?? "");
+        setSecret(p.data.secret ?? null);
+        setCanManage(p.data.canManage);
+      })
+      .finally(() => setLoaded(true));
+  }, []);
+
+  async function save(regenerateSecret = false) {
+    setBusy(true);
+    setMessage(null);
+    const res = await fetch("/api/workspace/notify", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: url.trim() || null, regenerateSecret }),
+    });
+    const p = await res.json();
+    if (p.success) {
+      setSecret(p.data.secret);
+      setMessage({ ok: true, text: p.data.url ? "Saved" : "Notifications turned off" });
+    } else {
+      setMessage({ ok: false, text: p.error ?? "Could not save" });
+    }
+    setBusy(false);
+  }
+
+  if (!loaded) return null;
+
+  return (
+    <section className="panel rounded p-4 sm:p-6">
+      <h2 className="text-base font-semibold mb-2">Lead notifications</h2>
+      <p className="mb-6 text-xs text-muted">
+        When a flow reaches a &ldquo;Notify me&rdquo; block, OpenReply sends the lead and the
+        conversation as JSON to this URL. Each request carries an{" "}
+        <code>X-OpenReply-Signature</code> header: <code>sha256=</code> plus the HMAC-SHA256 of the
+        body, using the secret below.
+      </p>
+      <div className="space-y-3">
+        <label className="block text-sm font-medium text-foreground" htmlFor="notify-url">
+          Notify webhook URL
+        </label>
+        <input
+          id="notify-url"
+          value={url}
+          onChange={(e) => setUrl(e.target.value)}
+          disabled={!canManage}
+          placeholder="https://example.com/hooks/openreply"
+          className="w-full rounded border border-border bg-surface px-4 py-2 text-sm text-foreground outline-none transition-colors focus:border-accent/40 disabled:opacity-60"
+        />
+        {secret && (
+          <div className="space-y-1">
+            <p className="text-sm font-medium text-foreground">Signing secret</p>
+            <div className="flex items-center gap-2">
+              <code className="min-w-0 flex-1 truncate rounded border border-border bg-surface px-3 py-2 text-xs">
+                {secret}
+              </code>
+              <button
+                type="button"
+                onClick={() => void navigator.clipboard?.writeText(secret)}
+                className="rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:text-foreground"
+              >
+                Copy
+              </button>
+              {canManage && (
+                <button
+                  type="button"
+                  onClick={() => save(true)}
+                  disabled={busy}
+                  className="rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:text-foreground disabled:opacity-50"
+                >
+                  Regenerate
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+        {canManage && (
+          <div className="flex items-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => save(false)}
+              disabled={busy}
+              className="rounded bg-accent px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
+            >
+              {busy ? "Saving..." : "Save"}
+            </button>
+            {message && (
+              <span className={`text-sm ${message.ok ? "text-success" : "text-error"}`}>
+                {message.text}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export default function SettingsPage() {
   const [data, setData] = useState<SettingsData | null>(null);
   const [membersData, setMembersData] = useState<WorkspaceMembersData | null>(
@@ -319,6 +429,8 @@ export default function SettingsPage() {
           </form>
         )}
       </section>
+
+      <NotifySection />
 
       <section className="panel rounded p-4 sm:p-6">
         <h2 className="text-base font-semibold mb-6">Usage</h2>

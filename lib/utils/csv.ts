@@ -85,3 +85,12 @@ export function instagramShortcode(value: string): string | null {
   const match = value.match(/instagram\.com\/(?:reels?|p|tv)\/([A-Za-z0-9_-]+)/i);
   return match ? match[1] : null;
 }
+
+/** Serialises rows to CSV; cells that could run as spreadsheet formulas get a leading quote. */
+export function toCsv(headers: string[], rows: string[][]): string {
+  const cell = (raw: string) => {
+    const v = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+    return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  };
+  return [headers, ...rows].map((r) => r.map(cell).join(",")).join("\n");
+}
