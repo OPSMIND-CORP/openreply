@@ -162,6 +162,8 @@ async function sweepCampaign(
   // Which media this campaign covers: its own post, or the recent feed if it
   // matches any post.
   const mediaIds: string[] = [];
+  // Prepared by the office, not yet tied to its reel ("office:<key>" is not a Meta media id).
+  if (automation.postId?.startsWith("office:")) return stat;
   if (automation.postId) {
     mediaIds.push(automation.postId);
     mediaIds.push(...(await adMediaFor(automation.postId)));

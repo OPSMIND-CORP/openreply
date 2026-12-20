@@ -234,6 +234,10 @@ model Automation {
   // Unpublished edits from the canvas; the published version keeps driving the campaign.
   flowDraft           Json?
 
+  // Set only on campaigns the office prepares (clave pub:<publicación>:<Nº>). The office
+  // routes only ever touch rows that carry it.
+  officeKey String? @unique
+
   @@index([workspaceId])
   @@index([instagramAccountId])
   @@index([postId])

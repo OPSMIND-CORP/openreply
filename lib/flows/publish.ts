@@ -55,7 +55,10 @@ function nextVersion(tx: Prisma.TransactionClient, automationId: string) {
 export async function publishGraph(
   automation: { id: string; workspaceId: string; postId: string | null; postUrl: string | null },
   input: FlowGraph,
-  postUrl?: string | null
+  postUrl?: string | null,
+  // keepDraft: leave this draft in place instead of clearing it; activate: turn the
+  // campaign on in the same transaction (the office needs both to be atomic).
+  options: { keepDraft?: Prisma.InputJsonValue; activate?: boolean } = {}
 ): Promise<{ versionId: string; version: number; graph: FlowGraph }> {
   const trigger = input.nodes[input.start];
   if (trigger?.type !== "trigger") throw new PublishError("The flow must start with the trigger");
@@ -139,7 +142,8 @@ export async function publishGraph(
         data: {
           activeFlowVersionId: created.id,
           // Published: the draft is no longer needed.
-          flowDraft: Prisma.DbNull,
+          flowDraft: options.keepDraft ?? Prisma.DbNull,
+          ...(options.activate ? { isActive: true } : {}),
           keywords: t.matchAnyWord ? [] : t.keywords,
           matchAnyWord: t.matchAnyWord,
           wholeWordMatch: t.wholeWordMatch,
