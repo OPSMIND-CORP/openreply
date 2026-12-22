@@ -43,3 +43,6 @@ next-env.d.ts
 
 /app/generated/prisma
 .gstack/
+
+# Claude Code personal permissions
+.claude/settings.local.json
